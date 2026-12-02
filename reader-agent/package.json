@@ -1,0 +1,8 @@
+{
+  "name": "2cqr-reader-agent",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Reads PC/SC RFID readers (HID OMNIKEY 5022) for the 2CQR page on this PC. No dependencies.",
+  "scripts": { "start": "node agent.js" }
+}

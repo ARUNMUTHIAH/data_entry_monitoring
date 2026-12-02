@@ -1,0 +1,136 @@
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { secureCall, answerBlob } from './secure.js';
+
+/* ---------------- Session (who is logged in, and their role) ---------------- */
+const KEY = '2cqr-session';
+
+export function getSession() {
+  try { return JSON.parse(localStorage.getItem(KEY)) || null; } catch { return null; }
+}
+export function saveSession(session) {
+  try { localStorage.setItem(KEY, JSON.stringify(session)); } catch { /* storage blocked */ }
+}
+export function clearSession() {
+  try { localStorage.removeItem(KEY); } catch { /* storage blocked */ }
+}
+export const currentUser = () => getSession()?.user || null;
+/** The logged-in user's ID, e.g. OP-04 or AD-01. */
+export const userId = () => currentUser()?.id || '';
+/** Where each role lands after login. */
+export const homeFor = (role) => (role === 'admin' ? '/admin/overview' : '/operator/new-record');
+
+/* ---------------- API ---------------- */
+// Every call is encrypted (secure.js): the address, the login token, what is sent and the answer.
+async function call(method, url, body) {
+  try {
+    return await secureCall(method, url, body, getSession()?.token);
+  } catch (e) {
+    if (e.network) throw e;
+    if (e.status) throw Object.assign(new Error(friendlyError(e.status, e.data?.error, url)), { data: e.data || {}, status: e.status });
+    throw Object.assign(new Error("Can't reach the server. Check the network connection, then try again."), { data: {}, network: true });
+  }
+}
+function check(r, url) {
+  // Session expired or server restarted: back to login
+  if (r.s === 401 && !url.startsWith('/auth/login')) {
+    clearSession();
+    if (window.location.pathname !== '/login') window.location.href = '/login';
+  }
+  if (r.s < 200 || r.s >= 300) {
+    const data = r.j && typeof r.j === 'object' ? r.j : {};
+    const err = new Error(friendlyError(r.s, data.error, url));
+    err.data = data;
+    err.status = r.s;
+    throw err;
+  }
+}
+async function request(method, url, body) {
+  const r = await call(method, url, body);
+  check(r, url);
+  return r.j ?? {};
+}
+
+/** A message a person can act on. Server messages written for users are kept; technical ones are replaced. */
+function friendlyError(status, msg, url) {
+  if (status === 401) return url.startsWith('/auth/login') ? (msg || 'Wrong username or password.') : 'Your login has expired. Please log in again.';
+  if (status === 403) return 'You do not have access to this. Ask the admin if you need it.';
+  if (status >= 500 || !msg || /^(Server error|Database error)|ER_[A-Z_]+|ECONN|ETIMEDOUT|Request failed/.test(msg)) {
+    if (status === 404) return 'That item was not found. It may have been removed. Refresh the page.';
+    return 'Something went wrong on the server, so this may not have been saved. Try again in a moment. If it keeps happening, tell the admin.';
+  }
+  return msg;
+}
+
+export const api = {
+  get: (url) => request('GET', url),
+  post: (url, body = {}) => request('POST', url, body),
+  put: (url, body = {}) => request('PUT', url, body),
+};
+
+/* ---------------- Files ---------------- */
+const apiPath = (url) => url.replace(/^\/api(?=\/)/, '');
+
+/** An image or document kept on the server, fetched through the encrypted channel, as a blob: address. */
+export async function fileBlobUrl(url) {
+  const path = apiPath(url);
+  const r = await call('GET', path);
+  check(r, path);
+  if (!r.b64 && r.b64 !== '') throw new Error('This file could not be opened.');
+  return URL.createObjectURL(answerBlob(r));
+}
+
+/** A one-time download address (60 seconds) for a file the browser saves itself: CSV, Excel, PDF, ZIP, backups. */
+export async function downloadUrl(url) {
+  const r = await api.post('/files/ticket', { url: `/api${apiPath(url)}` });
+  return r.url;
+}
+/** Starts a download (from a click). */
+export async function download(url) {
+  const href = await downloadUrl(url);
+  const a = document.createElement('a');
+  a.href = href;
+  a.rel = 'noopener';
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+}
+/** Opens a file in a new tab (from a click). The tab is opened at once, so the browser does not block it. */
+export async function openInNewTab(url) {
+  const w = window.open('', '_blank');
+  try {
+    const href = await downloadUrl(url);
+    if (w) { w.opener = null; w.location.href = href; } else window.location.href = href;
+  } catch (e) {
+    if (w) w.close();
+    throw e;
+  }
+}
+
+
+export async function logout() {
+  try { await api.post('/auth/logout'); } catch { /* already logged out */ }
+  clearSession();
+}
+
+/** Fetch JSON from the API. Returns { data, error, loading, reload, setData }. */
+export function useApi(url) {
+  const [data, setData] = useState(null);
+  const [error, setError] = useState(null);
+  const [loading, setLoading] = useState(true);
+  const latest = useRef(0); // only the newest request may set the data (an older, slower answer is dropped)
+
+  const reload = useCallback(() => {
+    const n = ++latest.current;
+    setLoading(true);
+    return api.get(url)
+      .then((d) => { if (n === latest.current) { setData(d); setError(null); } })
+      .catch((e) => { if (n === latest.current) setError(e.message); })
+      .finally(() => { if (n === latest.current) setLoading(false); });
+  }, [url]);
+
+  useEffect(() => { reload(); }, [reload]);
+  return { data, error, loading, reload, setData };
+}
+
+export const fmt = (n) => Number(n).toLocaleString('en-IN');
+export const fmtUS = (n) => Number(n).toLocaleString('en-US');

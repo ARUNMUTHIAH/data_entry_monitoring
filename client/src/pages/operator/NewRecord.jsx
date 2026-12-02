@@ -1,0 +1,811 @@
+import { createRef, useEffect, useMemo, useRef, useState } from 'react';
+import { Link, useNavigate, useOutletContext, useParams, useSearchParams } from 'react-router-dom';
+import { api } from '../../api.js';
+import { Pill, useToast } from '../../components/ui.jsx';
+import { RecordFields, TopPanels, blankValues, cleanIsbn, isFilled, isbnValid, withComputed, listedOption, optionForClass, onlyListed } from '../../components/RecordForm.jsx';
+import { validateQuantity } from '../../../../shared/formRules.js';
+import { accessionRange, accessionSettings, parseAccession } from '../../../../shared/accession.js';
+import { panelSettings } from '../../../../shared/panels.js';
+import { schemeLabel, schemeOf, followNumbers } from '../../../../shared/classification.js';
+import { fromDdc } from '../../../../shared/concordance.js';
+import BookImage, { coverPayload, imageUrl } from '../../components/BookImage.jsx';
+import { EMPTY_TAG, RfidTags, hasTag, useTagReader } from '../../components/TagReader.jsx';
+import TagWriter from '../../components/TagWriter.jsx';
+import { cleanTag, looksLikeIsbn13, tagProblem } from '../../../../shared/rfid.js';
+
+/* ---------- ISBN lookup -> form fields ---------- */
+// A field the admin added (or renamed) is matched to the lookup by its label, first match wins.
+const LABEL_MATCH = [
+  [/isbn[\s-]*10/i, 'isbn10'], [/isbn[\s-]*13/i, 'isbn13'],
+  [/sub[\s-]*title/i, 'subtitle'], [/\btitle\b/i, 'title'],
+  [/other|co[\s-]*author|joint|additional author/i, 'otherAuthors'], [/author|writer/i, 'author'],
+  [/statement of resp|by statement/i, 'byStatement'],
+  [/publish(ed|ing)? date|date of pub|pub(lication)? date/i, 'publishDate'],
+  [/year/i, 'year'], [/publisher|imprint/i, 'publisher'], [/place|city|location of pub/i, 'place'],
+  [/edition/i, 'edition'], [/pages|pagination|extent/i, 'pages'], [/series/i, 'series'],
+  [/description|summary|abstract|synopsis|blurb/i, 'description'], [/note/i, 'notes'],
+  [/subject/i, 'subjects'], [/keyword/i, 'keywords'], [/categor|genre/i, 'categories'],
+  [/dimension|size|height/i, 'dimensions'], [/weight/i, 'weight'], [/format|binding|cover type/i, 'format'],
+  [/language/i, 'language'], [/price|mrp|cost/i, 'price'],
+  [/\blccn\b/i, 'lccn'], [/\boclc\b/i, 'oclc'], [/\blcc\b|library of congress/i, 'lcc'],
+];
+const lookupKeyOf = (fd) => LABEL_MATCH.find(([re]) => re.test(fd.label || ''))?.[1];
+
+/** The lookup value for a field, shaped for its box (drop-down option, number, date), or '' when it does not fit. */
+function lookupValue(fd, book) {
+  let v = book[fd.key];
+  if (v === undefined || v === null || v === '') v = fd.key.startsWith('c_') || !(fd.key in book) ? book[lookupKeyOf(fd)] : v;
+  v = v === undefined || v === null ? '' : String(v).trim();
+  if (!v) return '';
+  if (fd.type === 'checkbox') return v === '1' || v === '0' ? v : '';
+  if (fd.type === 'select') {
+    // Only a listed option is filled; a value that is not in the list leaves the drop-down empty for the operator
+    const listed = listedOption(fd, v);
+    if (listed) return listed;
+    // Class number drop-down (e.g. Department): the option whose class number covers the number found
+    return fd.key === 'ddc' ? optionForClass(fd, v, book._scheme || 'DDC') : '';
+  }
+  if (fd.type === 'number') {
+    const n = (v.replace(/,/g, '').match(/\d+(\.\d+)?/g) || []).pop(); // "x, 272" -> 272, "₹ 425" -> 425
+    if (!n) return '';
+    if ((fd.min !== null && fd.min !== undefined && Number(n) < fd.min) || (fd.max !== null && fd.max !== undefined && Number(n) > fd.max)) return '';
+    return n;
+  }
+  if (fd.type === 'date') {
+    if (/^\d{4}-\d{2}-\d{2}$/.test(v)) return v;
+    const d = new Date(v);
+    return /\d{4}/.test(v) && /[a-z]{3}|\d{1,2}[/-]\d{1,2}/i.test(v) && !Number.isNaN(d.getTime())
+      ? `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}` : '';
+  }
+  if (fd.type !== 'textarea') v = v.replace(/\s+/g, ' '); // one-line box: no line breaks
+  return fd.maxLength ? v.slice(0, fd.maxLength) : v;
+}
+// Never filled from a lookup: numbers this library gives each copy, and the ISBN itself
+const NO_LOOKUP = new Set(['isbn', 'accession', 'rfid', 'quantity']);
+
+/**
+ * New book record (F3). Also used to finish a draft (?draft=D-1) and to edit a saved record (/operator/records/:key/edit).
+ * Accession numbers come from the database counter (auto), or are typed by the operator (manual mode, set by the admin).
+ * The fields, their order, mandatory fields and validation come from Settings > New record form.
+ */
+export default function NewRecord() {
+  const { key: editKey } = useParams();
+  const [params] = useSearchParams();
+  const draftId = params.get('draft');
+  const editing = !!editKey;
+  const { reloadDay } = useOutletContext();
+  const toast = useToast();
+  const navigate = useNavigate();
+
+  const [config, setConfig] = useState(null);
+  const [loadError, setLoadError] = useState(null);
+  const [values, setValues] = useState({});
+  const [nextAcc, setNextAcc] = useState(''); // next free accession, formatted (LIB/073453)
+  const [nextNo, setNextNo] = useState(null); // its number part (73453)
+  const [accTouched, setAccTouched] = useState(false); // operator typed over the suggested accession (manual mode)
+  const [noAcc, setNoAcc] = useState(false); // "None yet": save without an accession number
+  const [editAccMode, setEditAccMode] = useState('keep'); // edit: keep | next
+  const [accError, setAccError] = useState(null); // e.g. number already used on another computer
+  const [editInfo, setEditInfo] = useState(null); // { copy, copies, batch: [{key, acc}], acc, rfid }
+  const [applyToBatch, setApplyToBatch] = useState(true);
+  const [result, setResult] = useState(null);
+  const [ignore, setIgnore] = useState([]);
+  const [touched, setTouched] = useState(() => new Set());
+  const [showErrors, setShowErrors] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [lookup, setLookup] = useState({ state: 'idle' }); // idle | busy | found | none
+  const [lastSaved, setLastSaved] = useState(null);
+  // Book image: found by the ISBN lookup, or a photo the operator uploads / takes
+  const [cover, setCoverState] = useState(null);
+  const [foundCover, setFoundCover] = useState(null); // what the lookup found, to go back to after uploading
+  const coverChanged = useRef(false); // edit: send the image only when it was changed
+  const setCover = (c) => { coverChanged.current = true; setCoverState(c); };
+  const fromLookup = (c) => (!c ? null : c.imageId
+    ? { kind: 'image', id: c.imageId, src: imageUrl(c.imageId), source: c.source, auto: true }
+    : { kind: 'url', url: c.url, src: c.url, source: c.source, auto: true });
+  // RFID tag of each copy, read from the tag reader (or typed). Edit: one row, this copy's tag.
+  const [tags, setTags] = useState([EMPTY_TAG]);
+  const savedTag = useRef(''); // edit: the tag the record had when opened
+  const autoKeys = useRef(new Set()); // fields filled by the ISBN lookup and not changed since
+  const lastLooked = useRef('');
+  // Class number of each scheme for this book: from the lookup (WorldCat / Library of Congress / Open Library),
+  // or what the operator typed before changing the scheme. Changing the scheme puts that scheme's number in the box.
+  const classMemo = useRef({});
+  const [classInfo, setClassInfo] = useState(null); // { classes: { DDC, LCC, UDC, CC }, sources: { DDC: 'Library of Congress', ... } }
+  const timer = useRef();
+  const refs = useMemo(() => ({ isbn: createRef() }), []);
+  const formRef = useRef(null);
+  const saveBtnRef = useRef(null);
+  const savingRef = useRef(false); // blocks a second save while one is running (fast Enter / double click)
+  const focusAfterLoad = useRef(true);
+
+  // Load the form settings and, when editing, the record
+  useEffect(() => {
+    let live = true;
+    (async () => {
+      try {
+        const cfg = await api.get('/form-config');
+        let v = blankValues(cfg);
+        if (editing) {
+          const r = await api.get(`/records/${editKey}`);
+          v = { ...v, ...r.fields, accession: r.acc || '' };
+          setEditInfo({ copy: r.copy, copies: r.copies, batch: r.batch || [], acc: r.acc || '', rfid: r.fields.rfid });
+          savedTag.current = cleanTag(r.fields.rfid);
+          setTags([r.fields.rfid ? { tag: r.fields.rfid, state: 'saved', problem: '' } : EMPTY_TAG]);
+          setIgnore(r.ignore || []);
+          lastLooked.current = cleanIsbn(r.fields.isbn);
+          if (r.coverImageId) setCoverState({ kind: 'image', id: r.coverImageId, src: imageUrl(r.coverImageId), source: 'saved' });
+        } else {
+          const { accession, number } = await api.get('/records/next-accession');
+          setNextAcc(accession);
+          setNextNo(number);
+          v.accession = accession;
+          if (draftId) {
+            const d = await api.get(`/records/${draftId}`);
+            v = { ...v, ...d.fields, accession, quantity: String(d.copies || 1) };
+            setIgnore(d.ignore || []);
+            lastLooked.current = cleanIsbn(d.fields.isbn);
+            if (d.coverImageId) setCoverState({ kind: 'image', id: d.coverImageId, src: imageUrl(d.coverImageId), source: 'saved' });
+          }
+        }
+        if (!live) return;
+        setConfig(cfg);
+        // Drop-downs hold only listed options (a value saved before the list changed is left for the operator to pick)
+        setValues(onlyListed(v, cfg));
+      } catch (e) { if (live) setLoadError(e.message); }
+    })();
+    return () => { live = false; };
+  }, [editing, editKey, draftId]);
+
+  const full = useMemo(() => withComputed(values, config), [values, config]);
+  const quantity = Math.max(1, Math.round(Number(values.quantity) || 1));
+  const qField = config?.fields.find((f) => f.auto === 'quantity');
+  const copies = !editing && qField?.visible ? quantity : 1;
+  // Quantity is checked here because the server checks it only on save
+  const qErr = config && !editing ? validateQuantity(values.quantity, config) : null;
+  const selfKeys = editing ? (applyToBatch && editInfo?.batch?.length ? editInfo.batch.map((b) => b.key) : [editKey]) : [];
+
+  /* ---------- RFID tags ---------- */
+  const rfidFd = config?.fields.find((f) => f.auto === 'rfid');
+  const rfidOn = !!rfidFd?.visible;
+  // Tag writing (Settings): after each save the tag is placed on the reader, so it is not needed before saving
+  const tagWritingOn = !!config?.tagWriting;
+  const rfidRequired = rfidOn && !!rfidFd.required && !tagWritingOn;
+  // One row per copy; rows already read are kept when the quantity changes
+  useEffect(() => {
+    setTags((t) => (t.length === copies ? t : Array.from({ length: copies }, (_, i) => t[i] || EMPTY_TAG)));
+  }, [copies]);
+  const setTag = (i, v) => setTags((ts) => ts.map((t, j) => (j === i ? { ...EMPTY_TAG, ...v } : t)));
+  /** Asks the server whether the tag is already on a saved book. */
+  const checkTag = (i, tag) => {
+    setTag(i, { tag, state: 'checking' });
+    api.get(`/records/rfid-check?tag=${encodeURIComponent(tag)}${editing ? `&except=${encodeURIComponent(editKey)}` : ''}`)
+      .then((r) => setTags((ts) => ts.map((t, j) => (j === i && cleanTag(t.tag) === r.tag ? { tag: r.tag, state: r.ok ? 'ok' : 'bad', problem: r.ok ? '' : r.problem } : t))))
+      .catch((e) => setTags((ts) => ts.map((t, j) => (j === i && cleanTag(t.tag) === tag ? { ...t, state: 'unchecked', problem: `Not checked yet (${e.message}). It is checked again on save.` } : t))));
+  };
+  const sameAs = (tag, i) => tags.findIndex((t, j) => j !== i && cleanTag(t.tag) === tag);
+  // A tag (or a barcode) from the reader
+  const onReaderRead = (raw, where, from = {}) => {
+    // The barcode scanner types like the tag reader. A book's ISBN barcode goes to the ISBN box.
+    if (!from.agent && looksLikeIsbn13(raw) && config.fields.find((f) => f.key === 'isbn')?.visible) {
+      set('isbn', raw.replace(/[\s-]/g, ''));
+      toast.info('That was the ISBN barcode, so it went into the ISBN field.', { title: 'ISBN scanned' });
+      return;
+    }
+    const tag = cleanTag(raw);
+    const problem = tagProblem(tag);
+    if (problem) { toast.warning(problem, { title: 'Tag not read' }); return; }
+    const dup = sameAs(tag, -1);
+    if (dup >= 0) { toast.info(copies > 1 ? `This tag is already read for copy ${dup + 1}. Tap the next copy's tag.` : 'This tag is already read.', { title: 'Same tag' }); return; }
+    const inRow = where?.dataset?.rfidSlot;
+    let slot = inRow !== undefined ? Number(inRow) : tags.findIndex((t) => !hasTag(t));
+    if (slot < 0) {
+      if (copies > 1) { toast.warning(`All ${copies} tags are read. Remove one to read it again.`, { title: 'Every copy has a tag' }); return; }
+      slot = 0; // one copy: a new tap replaces the tag
+    }
+    checkTag(slot, tag);
+  };
+  // After saving: write each copy's accession number to its tag (PC/SC reader through the reader agent)
+  const [writeTags, setWriteTags] = useState(null);
+  useTagReader({ enabled: rfidOn && !writeTags, onRead: onReaderRead, skip: (el) => el?.id === 'f-isbn', onReadError: (m) => toast.warning(m, { title: 'Tag not read' }) });
+  const typeTag = (i, v) => setTag(i, { tag: v, state: v.trim() ? 'typed' : 'empty' });
+  // A typed tag is checked when the operator leaves the row or presses Enter
+  const commitTag = (i) => {
+    const t = tags[i];
+    if (!t || t.state !== 'typed') return;
+    const tag = cleanTag(t.tag);
+    if (!tag) { setTag(i, EMPTY_TAG); return; }
+    const problem = tagProblem(tag);
+    if (problem) { setTag(i, { tag, state: 'bad', problem }); return; }
+    const dup = sameAs(tag, i);
+    if (dup >= 0) { setTag(i, { tag, state: 'bad', problem: `Same tag as copy ${dup + 1}.` }); return; }
+    checkTag(i, tag);
+  };
+  const tagsRead = tags.filter((t) => hasTag(t) && t.state !== 'bad').length;
+
+  // Accession: how it is given on this screen
+  const fmt = accessionSettings(config);
+  const manual = fmt.mode === 'manual';
+  const accField = config?.fields.find((f) => f.auto === 'accession');
+  const accOptional = !!accField && !accField.required;
+  const typedAcc = parseAccession(values.accession, fmt);
+  /** What the server should do with the accession: next | manual | none | keep */
+  const accessionMode = () => {
+    if (noAcc) return 'none';
+    if (editing) {
+      if (manual && accTouched) return 'manual';
+      return editAccMode;
+    }
+    return manual && accTouched ? 'manual' : 'next';
+  };
+
+  // Checks run as they type (debounced)
+  useEffect(() => {
+    if (!config) return undefined;
+    clearTimeout(timer.current);
+    timer.current = setTimeout(() => { api.post('/checks', { fields: full, ignore, selfKeys }).then(setResult).catch(() => {}); }, 300);
+    return () => clearTimeout(timer.current);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [full, ignore, config, applyToBatch]);
+
+  // Look up book details as soon as a valid ISBN is typed or scanned
+  useEffect(() => {
+    if (!config?.isbnLookup) return undefined;
+    const isbn = cleanIsbn(values.isbn);
+    if (!isbnValid(isbn) || isbn === lastLooked.current) return undefined;
+    const t = setTimeout(() => runLookup(isbn), 350);
+    return () => clearTimeout(t);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [values.isbn, config]);
+
+  // A class number from the catalogue record for this ISBN fills the empty class number box by itself (no "Use"
+  // click needed), so the call number is made at once. The operator can still change it. Done once per ISBN:
+  // if the operator clears the box, it stays empty.
+  const autoClassFor = useRef('');
+  useEffect(() => {
+    if (!config) return;
+    const fd = config.fields.find((f) => f.key === 'ddc');
+    if (!fd?.visible || fd.readOnly || isFilled(values.ddc)) return;
+    const isbn = cleanIsbn(values.isbn);
+    if (!isbnValid(isbn) || autoClassFor.current === isbn) return;
+    const sch = schemeOf(values, config);
+    const sug = result?.suggestion;
+    const num = sch === 'DDC' ? (sug?.source === 'catalogue' ? sug.number : '') : (classInfo?.classes?.[sch] || '');
+    if (!num) return;
+    // A drop-down (e.g. Department) takes only one of its options
+    const val = fd.type === 'select' ? (listedOption(fd, num) || optionForClass(fd, num, sch)) : num;
+    if (!val) return;
+    autoClassFor.current = isbn;
+    set('ddc', val);
+    autoKeys.current.add('ddc');
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [result, classInfo, values.ddc, values.isbn, values.classScheme, config]);
+
+  const set = (k, v) => {
+    autoKeys.current.delete(k);
+    if (k === 'accession') { setAccTouched(true); setAccError(null); }
+    setValues((r) => {
+      const next = { ...r, [k]: v };
+      const ddcFd = config?.fields.find((f) => f.key === 'ddc');
+      if (k === 'classScheme' && ddcFd?.type !== 'select') {
+        const from = schemeOf(r, config);
+        const to = schemeOf(next, config);
+        if (from !== to) {
+          // Keep the number of the scheme we leave; take the new scheme's number (looked up, typed earlier, or made from DDC)
+          const memo = classMemo.current;
+          const cur = String(r.ddc ?? '').trim();
+          if (cur) memo[from] = cur;
+          next.ddc = memo[to] || fromDdc(memo.DDC, to) || '';
+          if (next.ddc) autoKeys.current.add('ddc'); else autoKeys.current.delete('ddc');
+        }
+      }
+      // Book number and call number follow the author, title, class number and scheme while they still hold what
+      // the system made; a value the operator typed is kept
+      if (config) followNumbers(r, next, config, { changed: k, auto: autoKeys.current });
+      return next;
+    });
+  };
+  const apply = (field, value) => set(field, value);
+  const blur = (k) => setTouched((t) => (t.has(k) ? t : new Set(t).add(k)));
+
+  async function runLookup(isbnIn) {
+    const isbn = cleanIsbn(isbnIn ?? values.isbn);
+    if (!isbnValid(isbn)) { setLookup({ state: 'none', note: 'Type or scan a valid ISBN first.' }); return; }
+    lastLooked.current = isbn;
+    setLookup({ state: 'busy' });
+    try {
+      const r = await api.get(`/isbn/${isbn}`);
+      const c = fromLookup(r.cover);
+      setFoundCover(c);
+      setCoverState((cur) => {
+        if (cur && !cur.auto) return cur; // keep the operator's own photo, or the image saved with the record
+        if (cur?.auto || c) coverChanged.current = true;
+        return c;
+      });
+      if (!r.found) { setLookup({ state: 'none', note: r.note, looked: true }); return; }
+      const fromCatalogue = /this catalogue/.test(r.source || '');
+      setClassInfo(!fromCatalogue && r.book?.classes ? { classes: r.book.classes, sources: r.book.classSource || {} } : null);
+      const filled = [];
+      setValues((cur) => {
+        const next = { ...cur };
+        const book = { ...r.book };
+        // An earlier copy in this catalogue gives its own scheme; take it first, so the class number matches it
+        const schemeFd = config.fields.find((f) => f.key === 'classScheme');
+        if (fromCatalogue && book.classScheme && schemeFd?.visible) {
+          const replaceable = !isFilled(cur.classScheme) || autoKeys.current.has('classScheme') || cur.classScheme === schemeFd.defaultValue;
+          if (replaceable && cur.classScheme !== book.classScheme && schemeFd.options.includes(book.classScheme)) {
+            next.classScheme = book.classScheme; autoKeys.current.add('classScheme'); filled.push(schemeFd.label);
+          }
+        }
+        // Online, the lookup gives a class number for each scheme (DDC and LCC from WorldCat / Library of Congress,
+        // UDC and CC made from the DDC): fill the one for the chosen scheme, and keep the others for a change of scheme
+        if (!fromCatalogue) {
+          const sch = schemeOf(next, config);
+          const classes = book.classes || {};
+          classMemo.current = { ...classes };
+          book.ddc = classes[sch];
+        } else if (book.ddc) {
+          classMemo.current = { [book.classScheme || 'DDC']: book.ddc };
+        }
+        book._scheme = schemeOf(next, config); // for a class number drop-down (option by its number)
+        delete book.classes;
+        delete book.classSource;
+        // Every field on the screen that the operator types into
+        for (const fd of config.fields) {
+          const k = fd.key;
+          if (NO_LOOKUP.has(k) || k === 'classScheme' || fd.auto || fd.readOnly || !fd.visible) continue;
+          if (fd.showIf && String(next[fd.showIf] ?? '') !== '1' && !(fromCatalogue && book[fd.showIf] === '1')) continue;
+          if (fd.type === 'checkbox' && !fromCatalogue) continue; // tick boxes describe this copy; only an earlier copy can tell
+          const val = lookupValue(fd, book);
+          if (!val) continue;
+          // Never overwrite what the operator typed. Replace only empty fields, defaults, or values from an earlier lookup.
+          const replaceable = !isFilled(cur[k]) || autoKeys.current.has(k) || (cur[k] === fd.defaultValue);
+          if (!replaceable || cur[k] === val) continue;
+          next[k] = val;
+          autoKeys.current.add(k);
+          filled.push(fd.label);
+        }
+        // Book number and call number: made from what was just filled (author, class number), unless the operator
+        // typed their own. They stay editable.
+        for (const k of followNumbers(cur, next, config, { auto: autoKeys.current })) {
+          const fd = config.fields.find((f) => f.key === k);
+          if (fd?.visible) filled.push(fd.label);
+        }
+        return next;
+      });
+      // No class number in the catalogues: the call number cannot be made yet, so say what to do
+      const scheme = schemeOf(values, config);
+      const callFd = config.fields.find((f) => f.key === 'callNumber');
+      const noClass = !fromCatalogue && callFd?.visible && !(r.book?.classes || {})[scheme] && !isFilled(values.ddc);
+      const note = [r.note, noClass ? `No ${scheme} class number was found for this ISBN. Type the class number and the ${callFd.label.toLowerCase()} fills in by itself.` : ''].filter(Boolean).join(' ');
+      setLookup({ state: 'found', source: r.source, filled, note, looked: true });
+    } catch (e) {
+      setLookup({ state: 'none', note: e.message });
+    }
+  }
+
+  /* ---------- Keyboard ---------- */
+  // Fields the operator can type into, in screen order
+  const editableEls = () => [...(formRef.current?.querySelectorAll('[id^="f-"]') || [])]
+    .filter((el) => !el.readOnly && !el.disabled && el.offsetParent !== null);
+  const focusEl = (el) => { if (!el) return; el.focus(); if (el.value && typeof el.select === 'function' && el.type !== 'date') el.select(); };
+  const focusFirst = () => focusEl(editableEls()[0]);
+  // Enter: next field; Shift+Enter: previous field; Enter in the last field: the Save button
+  const focusNext = (key, back = false) => {
+    const els = editableEls();
+    const i = els.findIndex((el) => el.id === `f-${key}`);
+    const next = els[i + (back ? -1 : 1)];
+    if (next) focusEl(next);
+    else if (!back) saveBtnRef.current?.focus();
+  };
+  const onEnter = (key, { back } = {}) => {
+    if (key === 'isbn' && !back) {
+      const isbn = cleanIsbn(values.isbn);
+      if (isbn && !isbnValid(isbn)) { runLookup(isbn); focusEl(refs.isbn.current); return; } // stay and fix it
+      // A scanner sends Enter after the barcode: look it up once, then carry on with the next field
+      if (isbn && config?.isbnLookup && isbn !== lastLooked.current) runLookup(isbn);
+    }
+    focusNext(key, back);
+  };
+
+  const scan = () => {
+    const el = refs.isbn.current;
+    if (!el) { toast.warning('The ISBN field is turned off on this form. Ask the admin to show it.', { title: 'No ISBN field' }); return; }
+    el.focus();
+    el.select?.();
+    toast.info('Scan the barcode on the back cover now. The details fill in by themselves.', { title: 'Ready to scan' });
+  };
+
+  const resetForNext = (accession, number) => {
+    setValues(blankValues(config, accession));
+    setNextAcc(accession);
+    setNextNo(number);
+    setAccTouched(false);
+    setNoAcc(false);
+    setAccError(null);
+    setTouched(new Set());
+    setShowErrors(false);
+    setIgnore([]);
+    setLookup({ state: 'idle' });
+    setTags([EMPTY_TAG]);
+    setCoverState(null);
+    setFoundCover(null);
+    coverChanged.current = false;
+    autoKeys.current = new Set();
+    lastLooked.current = '';
+    classMemo.current = {};
+    setClassInfo(null);
+    setTimeout(focusFirst, 0);
+  };
+
+  const firstError = (errors) => {
+    const order = config.fields.map((f) => f.key);
+    const k = order.find((key) => errors?.[key]);
+    const typed = (key) => !!config.fields.find((f) => f.key === key)?.manual;
+    const source = { bookNumber: typed('bookNumber') ? 'bookNumber' : 'author', callNumber: typed('callNumber') ? 'callNumber' : errors?.ddc || !isFilled(values.ddc) ? 'ddc' : 'author' }[k] || k;
+    const el = document.getElementById(`f-${source}`) || document.getElementById(`f-${k}`);
+    el?.focus();
+  };
+
+  const save = async (draft) => {
+    if (savingRef.current) return;
+    savingRef.current = true;
+    setSaving(true);
+    try {
+      if (!draft) {
+        // The checks already ran as the operator typed (result); the server checks again while saving, and answers
+        // with the fields to fix if something changed since. No extra round trip to the far-away database first.
+        const fresh = result || { blocked: false, errors: {} };
+        if (fresh.blocked || qErr) {
+          setShowErrors(true);
+          firstError({ ...(fresh.errors || {}), ...(qErr ? { quantity: qErr } : {}) });
+          toast.warning(`${Object.keys(fresh.errors || {}).length + (qErr ? 1 : 0) || 'Some'} field${Object.keys(fresh.errors || {}).length + (qErr ? 1 : 0) === 1 ? ' is' : 's are'} marked in red. Fill or correct them, then save again.`, { title: 'Not saved yet' });
+          return;
+        }
+      }
+      if (!draft && rfidOn) {
+        const focusRow = (i) => document.getElementById(i === 0 ? 'f-rfid' : `f-rfid-${i + 1}`)?.focus();
+        if (tags.some((t) => t.state === 'checking')) { toast.info('Still checking the RFID tag. Save again in a moment.', { title: 'One moment' }); return; }
+        const bad = tags.findIndex((t) => t.state === 'bad');
+        if (bad >= 0) { focusRow(bad); toast.error(`${copies > 1 ? `Copy ${bad + 1}: ` : ''}${tags[bad].problem}`, { title: 'RFID tag problem' }); return; }
+        const missing = tags.findIndex((t) => !hasTag(t));
+        if (rfidRequired && missing >= 0) {
+          setShowErrors(true);
+          focusRow(missing);
+          toast.warning(copies > 1 ? `Tap the RFID tag of every copy on the reader (${tagsRead} of ${copies} read).` : 'Tap the book\'s RFID tag on the reader before saving.', { title: 'RFID tag needed' });
+          return;
+        }
+      }
+      if (!draft && !cover && !window.confirm('This book has no image.\n\nOK: save without an image.\nCancel: go back and upload or take a photo of the front cover.')) return;
+      if (editing) {
+        const r = await api.put(`/records/${editKey}`, {
+          fields: full, applyToBatch: applyToBatch && editInfo?.copies > 1, ignore, accessionMode: accessionMode(), accession: values.accession,
+          ...(coverChanged.current ? { cover: coverPayload(cover) } : {}),
+          ...(rfidOn && cleanTag(tags[0]?.tag) !== savedTag.current ? { rfid: cleanTag(tags[0]?.tag) } : {}),
+        });
+        toast.success(r.updated.length > 1 ? `The changes were saved to all ${r.updated.length} copies.` : r.accession ? `Accession ${r.accession} is updated.` : 'The record is updated. It has no accession number yet.', { title: 'Changes saved' });
+        reloadDay?.();
+        navigate('/operator/my-records');
+        return;
+      }
+      const r = await api.post('/records', {
+        fields: full, quantity: qField?.visible ? values.quantity : 1, draft, draftId, ignore,
+        accessionMode: accessionMode(), accession: values.accession, cover: coverPayload(cover),
+        ...(rfidOn && !draft ? { rfids: tags.map((t) => cleanTag(t.tag)) } : {}),
+      });
+      if (draft) {
+        if (r.draft?.coverImageId) setCoverState({ kind: 'image', id: r.draft.coverImageId, src: imageUrl(r.draft.coverImageId), source: cover?.source || 'saved' });
+        toast.success('Find it under My records when you want to finish it.', { title: 'Draft saved' });
+        if (!draftId) navigate(`/operator/new-record?draft=${r.draft.key}`, { replace: true });
+        return;
+      }
+      const accs = r.accessions;
+      const first = accs[0]; const last = accs[accs.length - 1];
+      // Tag writing on: place each copy's tag on the reader; its accession number is written to it and the tag is linked.
+      // A tag already read for a copy during entry must be that copy's tag; otherwise any new tag is used.
+      if (tagWritingOn) {
+        const sentTags = rfidOn ? tags.map((t) => cleanTag(t.tag)) : [];
+        const toWrite = r.records.map((x, i) => ({ key: x.key, acc: x.acc, title: full.title, copy: i + 1, copies: r.records.length, expect: sentTags[i] || '' })).filter((x) => x.acc);
+        if (toWrite.length) setWriteTags(toWrite);
+      }
+      setLastSaved({ items: r.records, title: full.title, flags: r.flags });
+      const what = !first ? `${accs.length > 1 ? `${accs.length} copies` : 'Record'} saved without an accession number`
+        : accs.length > 1 ? `${accs.length} copies saved, accession ${first} to ${last}` : `Accession ${first} saved`;
+      if (r.flags) toast.success(`${what}. ${r.flags} thing${r.flags > 1 ? 's were' : ' was'} flagged, so a reviewer will check it.`, { title: 'Saved, sent for review' });
+      else toast.success(`${what}. No problems found.`, { title: 'Saved' });
+      resetForNext(r.nextAccession, r.nextNumber);
+      if (draftId) navigate('/operator/new-record', { replace: true });
+      reloadDay?.();
+    } catch (e) {
+      if (e.data?.errors?.accession) setAccError(e.data.errors.accession);
+      if (e.data?.code === 'ACCESSION_TAKEN') {
+        // Another computer used the number: refresh the suggestion from the database
+        api.get('/records/next-accession').then((n) => { setNextAcc(n.accession); setNextNo(n.number); if (manual && !accTouched) setValues((v) => ({ ...v, accession: n.accession })); }).catch(() => {});
+      }
+      if (e.data?.code === 'RFID_TAKEN') {
+        // Mark the rows whose tag is on another book
+        const taken = new Set(e.data.taken || []);
+        setTags((ts) => ts.map((t) => (taken.has(cleanTag(t.tag)) ? { ...t, state: 'bad', problem: 'Already on another book. Use a new tag.' } : t)));
+      }
+      if (e.data?.errors) { setShowErrors(true); firstError(e.data.errors); if (e.data.result) setResult(e.data.result); }
+      toast.error(e.message, { title: e.data?.code === 'ACCESSION_TAKEN' ? 'Accession number already used' : e.data?.code === 'RFID_TAKEN' ? 'RFID tag already used' : e.data?.errors ? 'Not saved yet' : 'Not saved' });
+    } finally { savingRef.current = false; setSaving(false); }
+  };
+
+  // Ctrl+Enter or Ctrl+S saves from anywhere on the page
+  const saveRef = useRef(save);
+  saveRef.current = save;
+  useEffect(() => {
+    const onKey = (e) => {
+      if (!(e.ctrlKey || e.metaKey) || e.altKey) return;
+      if (e.key === 'Enter' || e.key.toLowerCase() === 's') { e.preventDefault(); saveRef.current(false); }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, []);
+
+  // When the form first appears, put the cursor in the first field
+  useEffect(() => {
+    if (config && focusAfterLoad.current) { focusAfterLoad.current = false; setTimeout(focusFirst, 0); }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [config]);
+
+  if (loadError) return <div className="op-page"><div className="card muted">Could not load the form: {loadError}</div></div>;
+  if (!config) return <div className="op-page"><div className="card muted">Loading…</div></div>;
+
+  // Accession numbers this save will use (shown before saving)
+  const startNo = manual && accTouched ? typedAcc?.number : nextNo;
+  const planned = noAcc ? []
+    : (manual && accTouched && typedAcc && typedAcc.number === null) ? [typedAcc.text]
+      : Number.isInteger(startNo) ? accessionRange(startNo, copies, fmt) : [];
+  const accFrom = planned[0] || '';
+  const accTo = !editing && planned.length > 1 ? planned[planned.length - 1] : null;
+  const accUnlocked = manual && !noAcc;
+  let accDisplay;
+  if (noAcc) accDisplay = 'None yet';
+  else if (!accUnlocked) {
+    if (editing) accDisplay = editAccMode === 'next' ? 'Next free number, given on save' : (editInfo?.acc || 'None yet');
+    else accDisplay = accTo ? `${accFrom} – ${accTo}` : accFrom;
+  }
+  const display = {
+    ...(accDisplay !== undefined ? { accession: accDisplay } : {}),
+    bookNumber: full.bookNumber,
+    callNumber: full.callNumber,
+  };
+  const s = result?.suggestion;
+  const blockedCount = Object.keys(result?.errors || {}).length + (qErr ? 1 : 0);
+  const status = {
+    ...(result?.field || {}),
+    ...(qErr ? { quantity: { tone: 'red', text: qErr, block: true } } : {}),
+    ...(accError ? { accession: { tone: 'red', text: accError } } : {}),
+    ...(showErrors && rfidRequired && tagsRead < copies ? { rfid: { tone: 'red', text: copies > 1 ? `Tap the tag of every copy (${tagsRead} of ${copies} read).` : 'Tap the tag on the reader.' } } : {}),
+  };
+  // Enter in a tag row: next box (Shift+Enter: previous)
+  const focusFrom = (el, back) => {
+    const els = editableEls();
+    const next = els[els.indexOf(el) + (back ? -1 : 1)];
+    if (next) focusEl(next); else if (!back) saveBtnRef.current?.focus();
+  };
+  const rfidBox = rfidOn ? (
+    <RfidTags
+      tags={tags}
+      labels={editing ? [editInfo?.acc || ''] : planned}
+      onType={typeTag}
+      onCommit={commitTag}
+      onRemove={(i) => setTag(i, EMPTY_TAG)}
+      onEnter={(el, { back }) => focusFrom(el, back)}
+    />
+  ) : null;
+  // Small controls on the accession field
+  const accAddon = (() => {
+    if (!accField) return null;
+    if (accUnlocked && accTouched && nextAcc && values.accession !== nextAcc) {
+      return <button type="button" className="link-btn" onClick={() => { setValues((v) => ({ ...v, accession: nextAcc })); setAccTouched(false); setAccError(null); }}>Use next ({nextAcc})</button>;
+    }
+    if (editing && !manual && !editInfo?.acc && !noAcc) {
+      return editAccMode === 'next'
+        ? <button type="button" className="link-btn" onClick={() => setEditAccMode('keep')}>Undo</button>
+        : <button type="button" className="link-btn" onClick={() => setEditAccMode('next')}>Give next number</button>;
+    }
+    return null;
+  })();
+  const accBelow = accOptional && (!editing || manual || !editInfo?.acc) ? (
+    <label className="none-yet">
+      <input type="checkbox" checked={noAcc} onChange={(e) => { setNoAcc(e.target.checked); setAccError(null); }} />
+      None yet. Save without an accession number and add it later with Edit.
+    </label>
+  ) : null;
+
+  return (
+    <div className="op-page">
+      <div className="between">
+        <div className="row" style={{ gap: 12, flexWrap: 'wrap' }}>
+          <div className="page-title">{editing ? 'Edit book record' : draftId ? 'Finish draft' : 'New book record'}</div>
+          {editing
+            ? <span className="chip">{editInfo?.acc ? `Accession ${editInfo.acc}` : 'No accession number yet'}{editInfo?.copies > 1 ? ` · copy ${editInfo.copy} of ${editInfo.copies}` : ''}</span>
+            : <span className="chip">
+              {noAcc ? 'No accession number yet'
+                : !accFrom ? (manual ? 'Type the accession number' : 'Accession number')
+                  : accTo ? `Accession ${accFrom} to ${accTo} · ${copies} copies`
+                    : manual && accTouched ? `Accession ${accFrom} · typed` : `Accession ${accFrom} · next in the register`}
+            </span>}
+        </div>
+        <div className="row small">
+          {blockedCount > 0 && <Pill tone="red">{blockedCount} field{blockedCount > 1 ? 's' : ''} to fill or fix</Pill>}
+          {result && <Pill tone={result.flags ? 'amber' : 'green'} title="Flags send the saved record to review">{result.flags ? `${result.flags} flag${result.flags > 1 ? 's' : ''} for review` : 'No flags'}</Pill>}
+          <span className="muted">{result ? `${result.filled} of ${result.total} fields filled` : ''}</span>
+        </div>
+      </div>
+
+      {lastSaved && !editing && (
+        <div className="saved-banner">
+          <div>
+            <b>{lastSaved.items.length > 1 ? `${lastSaved.items.length} copies saved` : 'Saved'}</b> · {lastSaved.title}
+            <div className="row" style={{ gap: 6, marginTop: 6, flexWrap: 'wrap' }}>
+              {lastSaved.items.map((x, i) => <Link key={x.key} to={`/operator/records/${x.key}/edit`} className="acc-chip" title="Edit this record">{x.acc || `Copy ${i + 1}, no accession`} ✎</Link>)}
+            </div>
+          </div>
+          <button className="btn btn-sm btn-ghost" onClick={() => setLastSaved(null)} aria-label="Close">✕</button>
+        </div>
+      )}
+
+      <div className="grid nr-grid">
+        <div className="card" style={{ padding: 14 }} ref={formRef}>
+          {!editing && <TopPanels config={config} lookup={lookup} copies={copies} onScan={scan} tagsRead={rfidOn ? tagsRead : null} />}
+
+          {(editing || !panelSettings(config).scan.visible) && lookup.state !== 'idle' && (
+            <div className={`copies-note ${lookup.state === 'found' ? 'ok' : ''}`}>
+              {lookup.state === 'busy' ? 'Looking up the ISBN…'
+                : lookup.state === 'found' ? `Found in ${lookup.source}. ${lookup.filled.length ? `Filled: ${lookup.filled.join(', ')}.` : 'Your values were kept.'}`
+                  : lookup.note}
+            </div>
+          )}
+
+          <RecordFields
+            config={config}
+            values={full}
+            onChange={set}
+            status={status}
+            showErrors={showErrors}
+            touched={touched}
+            onBlur={blur}
+            display={display}
+            inputRefs={refs}
+            hide={editing ? ['quantity'] : []}
+            onEnter={onEnter}
+            unlock={accUnlocked ? ['accession'] : []}
+            below={accBelow ? { accession: accBelow } : {}}
+            custom={rfidBox ? { rfid: rfidBox } : {}}
+            wide={copies > 1 ? ['rfid'] : []}
+            addons={{
+              ...(config.isbnLookup ? { isbn: <button type="button" className="link-btn" onClick={() => runLookup()} disabled={lookup.state === 'busy'}>{lookup.state === 'busy' ? 'Looking up…' : 'Look up'}</button> } : {}),
+              ...(accAddon ? { accession: accAddon } : {}),
+            }}
+          />
+
+          {!editing && copies > 1 && (
+            <div className="copies-note">
+              Saving <b>{copies} copies</b> of this book.{' '}
+              {noAcc ? 'They are saved without accession numbers.'
+                : planned.length === copies
+                  ? <>Each copy gets the next accession number: <span className="mono">{planned.slice(0, 6).join(', ')}{copies > 6 ? ` … ${accTo}` : ''}</span>{!(manual && accTouched) && <span className="muted"> (checked again against the database when you save)</span>}</>
+                  : 'Type a number as the accession, so each copy can get the next number.'}
+            </div>
+          )}
+
+          <div className="form-actions">
+            {editing && editInfo?.copies > 1 && (
+              <label className="row small" style={{ gap: 6, marginRight: 'auto', cursor: 'pointer' }}>
+                <input type="checkbox" checked={applyToBatch} onChange={(e) => setApplyToBatch(e.target.checked)} />
+                Apply these changes to all {editInfo.copies} copies{editInfo.batch?.[0]?.acc ? ` (${editInfo.batch[0].acc} to ${editInfo.batch[editInfo.batch.length - 1].acc || '…'})` : ''}. The accession number stays per copy.
+              </label>
+            )}
+            {showErrors && blockedCount > 0 && <span className="small" style={{ color: 'var(--red)', marginRight: 'auto' }}>{blockedCount} field{blockedCount > 1 ? 's' : ''} to fix before saving</span>}
+            {editing
+              ? <Link to="/operator/my-records" className="btn btn-lg">Cancel</Link>
+              : <button className="btn btn-lg" onClick={() => save(true)} disabled={saving}>Save draft</button>}
+            <span className="tiny muted kbd-hint" style={{ marginRight: 'auto' }}><kbd>Enter</kbd> next field · <kbd>Shift</kbd>+<kbd>Enter</kbd> back · <kbd>Ctrl</kbd>+<kbd>Enter</kbd> save</span>
+            <button ref={saveBtnRef} className="btn btn-primary btn-lg" onClick={() => save(false)} disabled={saving}>
+              {saving ? 'Saving…' : editing ? 'Save changes' : copies > 1 ? `Save ${copies} copies` : 'Save record'}
+            </button>
+          </div>
+        </div>
+
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+          <BookImage cover={cover} onChange={setCover} found={foundCover} lookupDone={!!lookup.looked} hasIsbn={isbnValid(cleanIsbn(values.isbn))} />
+          {(result?.spelling?.length > 0 || ignore.length > 0) && (
+            <div className="card" style={{ padding: 14 }}>
+              <div className="between" style={{ marginBottom: 8 }}>
+                <div className="row"><span className="tag-ai">AI</span><span className="card-title">Spelling</span></div>
+                {result?.spelling?.some((sp) => sp.fixAll) && (
+                  <button className="btn btn-sm" onClick={() => result.spelling.forEach((sp) => sp.fixAll && apply(sp.fixAll.field, sp.fixAll.value))}>Fix all</button>
+                )}
+              </div>
+              {(result?.spelling || []).map((sp) => (
+                <div key={sp.field} className="spell-block">
+                  <div className="tiny muted" style={{ marginBottom: 4 }}>{sp.label}</div>
+                  {sp.words.map((w) => (
+                    <div key={w.word} className="spell-row">
+                      <span className="spell-bad">{w.word}</span>
+                      <span className="grow row" style={{ gap: 4, flexWrap: 'wrap' }}>
+                        {w.fixes.length ? w.fixes.map((fx) => (
+                          <button key={fx.label} className="sugg" onClick={() => apply(fx.field, fx.value)}>{fx.label}</button>
+                        )) : <span className="tiny muted">No suggestion. Check the book.</span>}
+                      </span>
+                      <button className="link-btn tiny" onClick={() => setIgnore((l) => [...l, w.word])} title="The word is correct. Stop flagging it on this record.">Ignore</button>
+                    </div>
+                  ))}
+                </div>
+              ))}
+              {ignore.length > 0 && (
+                <div className="tiny muted" style={{ marginTop: 6 }}>
+                  Ignored on this record: {ignore.join(', ')} · <button className="link-btn tiny" onClick={() => setIgnore([])}>Check again</button>
+                </div>
+              )}
+            </div>
+          )}
+
+          <div className="card" style={{ padding: 14 }}>
+            <div className="row" style={{ marginBottom: 10 }}>
+              {s?.source === 'catalogue' ? <span className="tag-rule">Catalogue</span> : <span className="tag-ai">AI</span>}
+              <span className="card-title">Suggested class number</span>
+            </div>
+            {s ? (
+              <>
+                <div style={{ border: '1.5px solid var(--green)', borderRadius: 8, padding: 12 }}>
+                  <div className="between"><span style={{ fontSize: 21, fontWeight: 700 }}>{s.number}</span>{s.source === 'catalogue' ? <Pill tone="green">From catalogue record</Pill> : <Pill tone={s.confidence === 'High' ? 'green' : 'amber'}>{s.confidence} confidence</Pill>}</div>
+                  <div className="bold" style={{ fontSize: 12, marginTop: 8 }}>{s.label}</div>
+                  <div className="tiny" style={{ color: '#555', marginTop: 6, lineHeight: 1.5 }}>{s.reason}</div>
+                  {String(values.ddc || '').trim() === s.number
+                    ? <div className="tiny green bold" style={{ marginTop: 10 }}>In use on this record</div>
+                    : <button className="btn btn-primary btn-sm" style={{ marginTop: 10 }} onClick={() => apply('ddc', s.number)}>Use {s.number}</button>}
+                </div>
+                {s.alt && (
+                  <div className="between" style={{ border: '1px solid var(--line)', borderRadius: 8, padding: '8px 10px', marginTop: 8 }}>
+                    <div><div className="tiny muted">Also possible</div><div className="bold small">{s.alt.number} · {s.alt.label}</div></div>
+                    <button className="btn btn-sm" onClick={() => apply('ddc', s.alt.number)}>Use</button>
+                  </div>
+                )}
+                {result?.ddcNote && <div className="tiny muted" style={{ marginTop: 8, lineHeight: 1.5 }}>{result.ddcNote}</div>}
+              </>
+            ) : schemeOf(values, config) !== 'DDC' ? (() => {
+              // UDC / LCC / CC: the number from the catalogues (or made from the DDC number) for the chosen scheme
+              const sch = schemeOf(values, config);
+              const ddcKnown = classInfo?.classes?.DDC || classMemo.current.DDC;
+              const num = classInfo?.classes?.[sch] || fromDdc(ddcKnown, sch);
+              const src = classInfo?.classes?.[sch] ? classInfo.sources[sch] : num ? `made from DDC ${ddcKnown}` : '';
+              if (!num) return <div className="small muted">No {sch} number found for this book. This record uses {schemeLabel(sch)}: type the class number from your {sch} schedules.</div>;
+              return (
+                <div style={{ border: '1.5px solid var(--green)', borderRadius: 8, padding: 12 }}>
+                  <div className="between"><span className="mono" style={{ fontSize: 21, fontWeight: 700 }}>{num}</span><Pill tone={/made from/.test(src) ? 'amber' : 'green'}>{sch}</Pill></div>
+                  <div className="tiny" style={{ color: '#555', marginTop: 6, lineHeight: 1.5 }}>
+                    {/made from/.test(src) ? `Main class ${src}. Add the facets from your ${sch} schedules.` : `From ${src}.`}
+                  </div>
+                  {String(values.ddc || '').trim() === num
+                    ? <div className="tiny green bold" style={{ marginTop: 10 }}>In use on this record</div>
+                    : <button className="btn btn-primary btn-sm" style={{ marginTop: 10 }} onClick={() => apply('ddc', num)}>Use {num}</button>}
+                </div>
+              );
+            })()
+              : <div className="small muted">Type the title and subject words to get a suggestion.</div>}
+          </div>
+
+          <div className="card" style={{ padding: 14 }}>
+            <div className="card-title" style={{ marginBottom: 10 }}>Checks on this record</div>
+            {(result?.checks || []).filter((c) => !c.spelling).map((c, i) => (
+              <div key={i} className={`check-item ${c.tone}`}>
+                <span className={c.kind === 'AI' ? 'tag-ai' : 'tag-rule'}>{c.kind}</span>
+                <span>
+                  {c.bold && <b>{c.bold}</b>}{c.bold && c.text && !/^[:\s]/.test(c.text) ? ' ' : ''}{c.text}
+                  {c.fix && <> <span className="underline" onClick={() => apply(c.fix.field, c.fix.value)}>Change it</span></>}
+                </span>
+              </div>
+            ))}
+            {result && !result.checks.some((c) => !c.spelling) && <div className="small muted">Nothing to check yet.</div>}
+          </div>
+        </div>
+      </div>
+      {writeTags && <TagWriter items={writeTags} heading={writeTags.length > 1 ? 'Write accession numbers to the tags' : 'Write accession to the tag'} onClose={() => setWriteTags(null)} />}
+    </div>
+  );
+}
