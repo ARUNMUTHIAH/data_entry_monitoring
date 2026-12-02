@@ -1,5 +1,5 @@
-import { useEffect, useState } from 'react';
-import { api, download, useApi } from '../../api.js';
+import { useEffect, useRef, useState } from 'react';
+import { api, download, pickSaveFile, saveToFile, useApi } from '../../api.js';
 import { Card, Loading, Pill, Toggle, useToast } from '../../components/ui.jsx';
 import { idleLabel } from '../../components/IdleLogout.jsx';
 
@@ -90,6 +90,7 @@ function BackupsCard() {
   const [busy, setBusy] = useState(false);
   const [s, setS] = useState(null);
   const [wasRunning, setWasRunning] = useState(false);
+  const saveTo = useRef(undefined); // where "Back up now" saves the file: a picked file, false = browser download, undefined = none
   useEffect(() => { if (data && !s) setS(data.settings); }, [data]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // While a backup is being written, follow it every 2 seconds and say when it is done
@@ -103,15 +104,44 @@ function BackupsCard() {
   useEffect(() => {
     if (!wasRunning || running || !data?.last) return;
     setWasRunning(false);
-    if (data.last.ok) toast.success(`${data.last.file} (${size(data.last.size)}) is ready to download.`, { title: 'Backup made' });
-    else toast.error(data.last.error, { title: 'Backup failed' });
+    const target = saveTo.current;
+    saveTo.current = undefined;
+    if (!data.last.ok) { toast.error(data.last.error, { title: 'Backup failed' }); return; }
+    if (target === undefined) { toast.success(`${data.last.file} (${size(data.last.size)}) is ready to download.`, { title: 'Backup made' }); return; }
+    const url = `/api/admin/backups/${encodeURIComponent(data.last.file)}/download`;
+    if (target) {
+      saveToFile(target, url)
+        .then(() => toast.success(`Saved as ${target.name} (${size(data.last.size)}) in the folder you chose.`, { title: 'Backup saved' }))
+        .catch((e) => toast.error(`${e.message} The backup is still on the server: use Download below.`, { title: 'Backup not saved' }));
+    } else {
+      download(url)
+        .then(() => toast.success(`${data.last.file} (${size(data.last.size)}) is downloading to your Downloads folder.`, { title: 'Backup made' }))
+        .catch((e) => toast.error(e.message, { title: 'Not downloaded' }));
+    }
   }, [running, wasRunning, data, toast]);
 
   if (!data || !s) return <Card title="Backups"><Loading error={error} /></Card>;
 
+  // Asks first where to save the backup (folder and file name), then makes it and saves it there
   const backupNow = async () => {
+    let target;
+    try { target = await pickSaveFile(`backup-${new Date().toISOString().slice(0, 10)}.sql.gz`); } catch (e) { toast.error(e.message, { title: 'Cannot save there' }); return; }
+    if (target === null) return; // cancelled: no backup
+    saveTo.current = target || false;
     setBusy(true);
-    try { setData(await api.post('/admin/backups')); } catch (e) { toast.error(e.message, { title: 'Backup not made' }); } finally { setBusy(false); }
+    // A small database can be done before the answer comes: wasRunning makes the save run in that case too
+    try { setData(await api.post('/admin/backups')); setWasRunning(true); } catch (e) { saveTo.current = undefined; toast.error(e.message, { title: 'Backup not made' }); } finally { setBusy(false); }
+  };
+  // Download a saved backup: asks where to save it
+  const downloadFile = async (f) => {
+    const url = `/api/admin/backups/${encodeURIComponent(f.name)}/download`;
+    try {
+      const target = await pickSaveFile(f.name);
+      if (target === null) return;
+      if (!target) { await download(url); return; }
+      await saveToFile(target, url);
+      toast.success(`Saved as ${target.name} in the folder you chose.`, { title: 'Backup saved' });
+    } catch (e) { toast.error(e.message, { title: 'Not downloaded' }); }
   };
   const remove = async (f) => {
     if (!window.confirm(`Delete the backup ${f.name}? It cannot be brought back.`)) return;
@@ -135,7 +165,7 @@ function BackupsCard() {
     <Card title="Backups" right={<Pill tone={data.settings.auto ? 'green' : 'amber'}>{data.settings.auto ? 'Automatic: on' : 'Automatic: off'}</Pill>}>
       <p className="small muted" style={{ lineHeight: 1.55, marginBottom: 12 }}>
         A backup is a full copy of the database: every book record, image, operator, attendance and payment. Keep a recent copy
-        somewhere other than this server (download it to another computer or a drive).
+        somewhere other than this server (download it to another computer or a drive). "Back up now" asks where to save the file.
       </p>
 
       {/* Back up now */}
@@ -199,7 +229,7 @@ function BackupsCard() {
                   <td><Pill tone={f.kind === 'auto' ? 'gray' : 'blue'}>{f.kind === 'auto' ? 'Automatic' : 'Manual'}</Pill></td>
                   <td className="r small">{size(f.size)}</td>
                   <td className="r" style={{ whiteSpace: 'nowrap' }}>
-                    <button className="btn btn-sm" onClick={() => download(`/api/admin/backups/${encodeURIComponent(f.name)}/download`).catch((e) => toast.error(e.message, { title: 'Not downloaded' }))}>Download</button>{' '}
+                    <button className="btn btn-sm" onClick={() => downloadFile(f)} title="Choose the folder and save this backup there">Download</button>{' '}
                     <button className="btn btn-sm btn-ghost" onClick={() => remove(f)} title="Delete this backup">Delete</button>
                   </td>
                 </tr>

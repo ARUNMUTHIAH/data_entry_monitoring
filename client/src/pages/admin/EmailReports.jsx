@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { api, useApi } from '../../api.js';
 import { Card, Loading, PasswordInput, Pill, Toggle, useToast } from '../../components/ui.jsx';
 
@@ -10,13 +10,15 @@ import { Card, Loading, PasswordInput, Pill, Toggle, useToast } from '../../comp
  */
 export default function EmailReports() {
   const { data, error, setData } = useApi('/admin/email');
+  // What is typed in Mail settings but not saved yet: the schedule says to save it first
+  const [typed, setTyped] = useState({ dirty: false, receivers: [] });
   if (!data) return <Loading error={error} />;
   return (
     <div className="page">
       <div className="grid email-grid" style={{ alignItems: 'start' }}>
-        <MailServerCard data={data} setData={setData} />
+        <MailServerCard data={data} setData={setData} onTyped={setTyped} />
         <div style={{ display: 'flex', flexDirection: 'column', gap: 12, minWidth: 0 }}>
-          <ScheduleCard data={data} setData={setData} />
+          <ScheduleCard data={data} setData={setData} typed={typed} />
           <LogCard log={data.log} />
         </div>
       </div>
@@ -32,7 +34,7 @@ const DEFAULT_PORT = { starttls: 587, ssl: 465, none: 25 };
 const SECURITY_LABEL = { starttls: 'STARTTLS (587)', ssl: 'SSL / TLS (465)', none: 'None' };
 
 /** Mail settings: SMTP server, login, sender and the receivers. Saved together with one button. */
-function MailServerCard({ data, setData }) {
+function MailServerCard({ data, setData, onTyped }) {
   const toast = useToast();
   const saved = data.settings;
   const fromSaved = (s) => ({
@@ -49,6 +51,8 @@ function MailServerCard({ data, setData }) {
     host: v.host.trim(), port: Number(v.port), security: v.security, username: v.username.trim(),
     password: v.password, fromEmail: v.fromEmail.trim() || v.username.trim(), receivers, enabled: saved.enabled, ...patch,
   });
+  const typedKey = `${dirty}|${receivers.join(',')}`;
+  useEffect(() => { onTyped?.({ dirty, receivers }); }, [typedKey]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const save = async (patch = {}) => {
     if (wrong) { toast.error(`Receivers: "${wrong}" is not an email address.`, { title: 'Not saved' }); return; }
@@ -115,7 +119,7 @@ const COVERS = { daily: 'that day', weekly: 'last week (Mon to Sun)', monthly: '
 const NAME_OF = { daily: 'Daily report', weekly: 'Weekly report', monthly: 'Monthly report' };
 const DEFAULT_REPORTS = ['daily', 'work'];
 
-function ScheduleCard({ data, setData }) {
+function ScheduleCard({ data, setData, typed = { dirty: false, receivers: [] } }) {
   const toast = useToast();
   const s = data.schedules[0] || null; // the one schedule (the first, if several were made before)
   const receivers = data.settings.receivers;
@@ -230,8 +234,11 @@ function ScheduleCard({ data, setData }) {
       <div className="sched-step">
         <div className="sched-q">4. Sent to</div>
         <div className="small" style={{ wordBreak: 'break-word' }}>
-          {receivers.length ? receivers.join(', ') : <span style={{ color: 'var(--red)' }}>No receivers yet. Add them in Mail settings.</span>}
+          {receivers.length ? receivers.join(', ') : typed.receivers.length
+            ? <span style={{ color: 'var(--red)' }}>{typed.receivers.join(', ')} not saved yet. Click <b>Save</b> under Mail settings first.</span>
+            : <span style={{ color: 'var(--red)' }}>No receivers yet. Add them in Mail settings and click Save there.</span>}
         </div>
+        {receivers.length > 0 && typed.dirty && <div className="tiny" style={{ color: 'var(--red)', marginTop: 2 }}>Mail settings have changes that are not saved. Click Save there first.</div>}
         <div className="tiny muted" style={{ marginTop: 2 }}>The receivers in Mail settings.</div>
       </div>
 

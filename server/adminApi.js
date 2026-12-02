@@ -417,8 +417,8 @@ async function decide(user, { keys = [], action, note, type }) {
             oldValue = rowToRecord(b).fields[primary.field_key] ?? '';
             const own = customColumnOf(primary.field_key);
             await conn.query(
-              `UPDATE books SET custom_fields = JSON_SET(COALESCE(custom_fields, JSON_OBJECT()), ?, ?)${own ? `, \`${own}\` = ?` : ''} WHERE id = ?`,
-              own ? [`$."${primary.field_key}"`, primary.suggested_value, primary.suggested_value, id] : [`$."${primary.field_key}"`, primary.suggested_value, id],
+              `UPDATE books SET custom_fields = JSON_SET(COALESCE(custom_fields, JSON_OBJECT()), ?, ?)${own ? ', ?? = ?' : ''} WHERE id = ?`,
+              own ? [`$."${primary.field_key}"`, primary.suggested_value, own, primary.suggested_value, id] : [`$."${primary.field_key}"`, primary.suggested_value, id],
             );
           }
           await conn.query('INSERT INTO book_edit_log SET ?', [{ book_id: id, accession: b.accession, action: 'review', changed_by: user.id, old_values: JSON.stringify({ [primary.field_key]: oldValue }), new_values: JSON.stringify({ [primary.field_key]: primary.suggested_value }) }]);
@@ -841,7 +841,7 @@ async function listGet(kind, search) {
     return { kind, items: (await q('SELECT wrong, correct FROM spelling_corrections WHERE (? = \'\' OR wrong LIKE ? OR correct LIKE ?) ORDER BY wrong LIMIT 500', [search || '', `%${search || ''}%`, `%${search || ''}%`])).map((r) => ({ id: r.wrong, name: r.wrong, correct: r.correct, status: 'approved' })) };
   }
   const L = Object.hasOwn(LISTS, kind) ? LISTS[kind] : null; if (!L) throw bad('Unknown list.', 404);
-  const items = await q(`SELECT id, name, status, added_by, created_at FROM ${L.table} WHERE (? = '' OR name LIKE ?) ORDER BY status = 'pending' DESC, name LIMIT 1000`, [search || '', `%${search || ''}%`]);
+  const items = await q(`SELECT id, name, status, added_by, created_at FROM ?? WHERE (? = '' OR name LIKE ?) ORDER BY status = 'pending' DESC, name LIMIT 1000`, [L.table, search || '', `%${search || ''}%`]);
   return { kind, items: items.map((r) => ({ id: r.id, name: r.name, status: r.status, addedBy: r.added_by, added: dayMonth(r.created_at) })) };
 }
 async function listAdd(user, kind, body) {
@@ -854,7 +854,7 @@ async function listAdd(user, kind, body) {
   } else {
     const L = Object.hasOwn(LISTS, kind) ? LISTS[kind] : null; if (!L) throw bad('Unknown list.', 404);
     if (kind === 'authors' && !name.includes(',')) throw bad('Write authors surname first, with a comma: "Kernighan, Brian W."');
-    await db().query(`INSERT INTO ${L.table} (name, status, added_by, approved_by) VALUES (?, 'approved', ?, ?) ON DUPLICATE KEY UPDATE status = 'approved', approved_by = VALUES(approved_by)`, [name.slice(0, 255), user.id, user.id]);
+    await db().query(`INSERT INTO ?? (name, status, added_by, approved_by) VALUES (?, 'approved', ?, ?) ON DUPLICATE KEY UPDATE status = 'approved', approved_by = VALUES(approved_by)`, [L.table, name.slice(0, 255), user.id, user.id]);
   }
   await audit(user, 'list.add', kind, name);
   await loadRefData();
@@ -865,8 +865,8 @@ async function listChange(user, kind, id, action) {
     await db().query('DELETE FROM spelling_corrections WHERE wrong = ?', [String(id)]);
   } else {
     const L = Object.hasOwn(LISTS, kind) ? LISTS[kind] : null; if (!L) throw bad('Unknown list.', 404);
-    if (action === 'approve') await db().query(`UPDATE ${L.table} SET status = 'approved', approved_by = ? WHERE id = ?`, [user.id, Number(id)]);
-    else if (action === 'delete') await db().query(`DELETE FROM ${L.table} WHERE id = ?`, [Number(id)]);
+    if (action === 'approve') await db().query("UPDATE ?? SET status = 'approved', approved_by = ? WHERE id = ?", [L.table, user.id, Number(id)]);
+    else if (action === 'delete') await db().query('DELETE FROM ?? WHERE id = ?', [L.table, Number(id)]);
     else throw bad('Unknown action.');
   }
   await audit(user, `list.${action}`, kind, id);

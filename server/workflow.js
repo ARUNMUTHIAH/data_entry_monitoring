@@ -105,7 +105,7 @@ export async function writeNewSaveRows(conn, ids, plan, result) {
 async function insertMany(conn, table, rows) {
   if (!rows.length) return;
   const cols = [...new Set(rows.flatMap((r) => Object.keys(r)))];
-  await conn.query(`INSERT INTO ${table} (${cols.map((c) => `\`${c}\``).join(', ')}) VALUES ?`, [rows.map((r) => cols.map((c) => (r[c] === undefined ? null : r[c])))]);
+  await conn.query('INSERT INTO ?? (??) VALUES ?', [table, cols, rows.map((r) => cols.map((c) => (r[c] === undefined ? null : r[c])))]);
 }
 
 /** The "record saved" event for the operator's timeline. */

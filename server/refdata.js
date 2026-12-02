@@ -40,5 +40,5 @@ export async function notePendingName(kind, name, by) {
   const table = kind === 'author' ? 'approved_authors' : 'approved_publishers';
   const v = String(name || '').trim();
   if (!v || v.length > 255) return;
-  await db().query(`INSERT IGNORE INTO ${table} (name, status, added_by) VALUES (?, 'pending', ?)`, [v, by || null]);
+  await db().query("INSERT IGNORE INTO ?? (name, status, added_by) VALUES (?, 'pending', ?)", [table, v, by || null]);
 }

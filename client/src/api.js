@@ -94,6 +94,27 @@ export async function download(url) {
   a.click();
   a.remove();
 }
+/**
+ * Asks where to save a file: the browser's "Save as" window, where the user picks the folder and name.
+ * Must be called straight from a click. Returns a file handle, null when the user cancelled, or undefined when
+ * the browser has no such window (Firefox, Safari): then use download(), which saves to the browser's download place.
+ */
+export async function pickSaveFile(suggestedName, { description = 'Backup file', ext = '.gz', mime = 'application/gzip' } = {}) {
+  if (typeof window.showSaveFilePicker !== 'function') return undefined;
+  try {
+    return await window.showSaveFilePicker({ suggestedName, types: [{ description, accept: { [mime]: [ext] } }] });
+  } catch (e) {
+    if (e?.name === 'AbortError') return null; // cancelled
+    throw e;
+  }
+}
+/** Writes a server file into a file picked with pickSaveFile. */
+export async function saveToFile(handle, url) {
+  const href = await downloadUrl(url);
+  const res = await fetch(href);
+  if (!res.ok || !res.body) throw new Error('The file could not be downloaded. Try again.');
+  await res.body.pipeTo(await handle.createWritable());
+}
 /** Opens a file in a new tab (from a click). The tab is opened at once, so the browser does not block it. */
 export async function openInNewTab(url) {
   const w = window.open('', '_blank');

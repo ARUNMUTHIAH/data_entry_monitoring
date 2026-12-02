@@ -6,7 +6,7 @@ import { RecordFields, TopPanels, blankValues, cleanIsbn, isFilled, isbnValid, w
 import { validateQuantity } from '../../../../shared/formRules.js';
 import { accessionRange, accessionSettings, parseAccession } from '../../../../shared/accession.js';
 import { panelSettings } from '../../../../shared/panels.js';
-import { schemeLabel, schemeOf, followNumbers } from '../../../../shared/classification.js';
+import { schemeLabel, schemeOf, followNumbers, classNumberOf } from '../../../../shared/classification.js';
 import { fromDdc } from '../../../../shared/concordance.js';
 import BookImage, { coverPayload, imageUrl } from '../../components/BookImage.jsx';
 import { EMPTY_TAG, RfidTags, hasTag, useTagReader } from '../../components/TagReader.jsx';
@@ -281,6 +281,34 @@ export default function NewRecord() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [result, classInfo, values.ddc, values.isbn, values.classScheme, config]);
 
+  // The class number found for this ISBN, in the chosen scheme (catalogue record, online lookup or an earlier copy)
+  const foundClass = () => {
+    if (!config) return '';
+    const sch = schemeOf(values, config);
+    const sug = result?.suggestion;
+    return (sch === 'DDC' && sug?.source === 'catalogue' ? sug.number : '') || classInfo?.classes?.[sch] || classMemo.current[sch] || '';
+  };
+
+  // When the class number box cannot hold the number found (it is turned off, or it is a drop-down such as
+  // Department with no option for it), the call number is made straight from the found number and the book number.
+  // It keeps following the book number until the operator types their own call number.
+  useEffect(() => {
+    if (!config) return;
+    const callFd = config.fields.find((f) => f.key === 'callNumber');
+    if (!callFd?.visible || callFd.readOnly) return;
+    if (classNumberOf(values, config)) return; // the class number box gives the call number (see followNumbers)
+    const cur = String(values.callNumber ?? '').trim();
+    if (cur && !autoKeys.current.has('callNumber')) return; // typed by the operator: keep it
+    const num = foundClass();
+    if (!num) return;
+    const book = String(values.bookNumber ?? '').trim();
+    const want = book ? `${num} ${book}` : num;
+    if (cur === want) return;
+    autoKeys.current.add('callNumber');
+    setValues((r) => ({ ...r, callNumber: want }));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [result, classInfo, values.ddc, values.bookNumber, values.callNumber, values.classScheme, config]);
+
   const set = (k, v) => {
     autoKeys.current.delete(k);
     if (k === 'accession') { setAccTouched(true); setAccError(null); }
@@ -305,7 +333,22 @@ export default function NewRecord() {
       return next;
     });
   };
-  const apply = (field, value) => set(field, value);
+  // A class number is in use when it is in the class number box or starts the call number
+  const inUse = (n) => {
+    const call = String(values.callNumber || '').trim();
+    return String(values.ddc || '').trim() === n || call === n || call.startsWith(`${n} `);
+  };
+  const apply = (field, value) => {
+    // "Use <number>" with a class number drop-down that has no option for it: put the number in the call number
+    const fd = config?.fields.find((f) => f.key === 'ddc');
+    if (field === 'ddc' && fd?.type === 'select' && !listedOption(fd, value) && !optionForClass(fd, value, schemeOf(values, config))) {
+      const book = String(values.bookNumber ?? '').trim();
+      set('callNumber', book ? `${value} ${book}` : value);
+      autoKeys.current.add('callNumber');
+      return;
+    }
+    set(field, value);
+  };
   const blur = (k) => setTouched((t) => (t.has(k) ? t : new Set(t).add(k)));
 
   async function runLookup(isbnIn) {
@@ -756,7 +799,7 @@ export default function NewRecord() {
                   <div className="between"><span style={{ fontSize: 21, fontWeight: 700 }}>{s.number}</span>{s.source === 'catalogue' ? <Pill tone="green">From catalogue record</Pill> : <Pill tone={s.confidence === 'High' ? 'green' : 'amber'}>{s.confidence} confidence</Pill>}</div>
                   <div className="bold" style={{ fontSize: 12, marginTop: 8 }}>{s.label}</div>
                   <div className="tiny" style={{ color: '#555', marginTop: 6, lineHeight: 1.5 }}>{s.reason}</div>
-                  {String(values.ddc || '').trim() === s.number
+                  {inUse(s.number)
                     ? <div className="tiny green bold" style={{ marginTop: 10 }}>In use on this record</div>
                     : <button className="btn btn-primary btn-sm" style={{ marginTop: 10 }} onClick={() => apply('ddc', s.number)}>Use {s.number}</button>}
                 </div>
@@ -781,7 +824,7 @@ export default function NewRecord() {
                   <div className="tiny" style={{ color: '#555', marginTop: 6, lineHeight: 1.5 }}>
                     {/made from/.test(src) ? `Main class ${src}. Add the facets from your ${sch} schedules.` : `From ${src}.`}
                   </div>
-                  {String(values.ddc || '').trim() === num
+                  {inUse(num)
                     ? <div className="tiny green bold" style={{ marginTop: 10 }}>In use on this record</div>
                     : <button className="btn btn-primary btn-sm" style={{ marginTop: 10 }} onClick={() => apply('ddc', num)}>Use {num}</button>}
                 </div>

@@ -7,6 +7,7 @@ import { fileURLToPath } from 'node:url';
 import mysql from 'mysql2/promise';
 import { formatAccession } from '../shared/accession.js';
 import { sqlLocalDate } from './time.js';
+import { migrate, migrateAfter } from './migrations.js';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const envFile = path.join(here, '.env');
@@ -67,14 +68,14 @@ export async function ensureCustomColumns(keys) {
     for (const k of want) {
       if (customCols.has(k.toLowerCase())) continue;
       try {
-        await conn.query(`ALTER TABLE books ADD COLUMN \`${k}\` TEXT NULL`);
+        await conn.query('ALTER TABLE books ADD COLUMN ?? TEXT NULL', [k]);
       } catch (e) {
         if (e.code !== 'ER_DUP_FIELDNAME') throw e; // added at the same moment elsewhere: fine
       }
       const jpath = `$."${k}"`;
       await conn.query(
-        `UPDATE books SET \`${k}\` = NULLIF(JSON_UNQUOTE(JSON_EXTRACT(custom_fields, ?)), '') WHERE \`${k}\` IS NULL AND JSON_CONTAINS_PATH(custom_fields, 'one', ?)`,
-        [jpath, jpath],
+        "UPDATE books SET ?? = NULLIF(JSON_UNQUOTE(JSON_EXTRACT(custom_fields, ?)), '') WHERE ?? IS NULL AND JSON_CONTAINS_PATH(custom_fields, 'one', ?)",
+        [k, jpath, k, jpath],
       );
       customCols.set(k.toLowerCase(), k);
       added.push(k);
@@ -102,23 +103,28 @@ export class AccessionTakenError extends Error {
   }
 }
 
+/** Reads a .sql file next to this one and splits it into single statements (comments removed). The files hold
+ *  only plain DDL/INSERTs (no procedures, no ';' inside strings), so a statement ends with ';' at the end of a line. */
+async function sqlStatements(file) {
+  const text = (await fs.promises.readFile(path.join(here, file), 'utf8')).replace(/--.*$/gm, '');
+  return text.split(/;[ \t]*(?:\r?\n|$)/).map((x) => x.trim()).filter(Boolean);
+}
+
 /** Creates the database and tables if they are missing (same statements as schema.sql), after bringing old tables up to date. */
 export async function initDb() {
-  const admin = await mysql.createConnection({ ...base, multipleStatements: true });
+  const admin = await mysql.createConnection(base);
   try {
     await admin.query(`CREATE DATABASE IF NOT EXISTS \`${DB_NAME}\` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci`);
     await admin.query(`USE \`${DB_NAME}\``);
     await migrate(admin);
-    const sql = fs.readFileSync(path.join(here, 'schema.sql'), 'utf8')
-      .replace(/--.*$/gm, '')
-      .replaceAll('data_entry_monitor', DB_NAME);
-    await admin.query(sql);
+    // One statement per query: the connection never allows several statements in one call
+    for (const stmt of await sqlStatements('schema.sql')) await admin.query(stmt.replaceAll('data_entry_monitor', DB_NAME));
     // A new database gets its starting data once (seed.sql); after that everything is changed in the app
     const [[{ n }]] = await admin.query('SELECT COUNT(*) n FROM projects');
     if (!n) {
       const pw = process.env.INITIAL_ADMIN_PASSWORD;
       if (!pw || pw.length < 6) throw new Error('New database: set INITIAL_ADMIN_PASSWORD (6 or more characters) in server/.env for the first "admin" login.');
-      await admin.query(fs.readFileSync(path.join(here, 'seed.sql'), 'utf8').replace(/--.*$/gm, ''));
+      for (const stmt of await sqlStatements('seed.sql')) await admin.query(stmt);
       const { hashPassword } = await import('./auth.js');
       await admin.query("UPDATE users SET password_hash = ? WHERE username = 'admin'", [hashPassword(pw)]);
       console.log('New database: starting data added. Log in as "admin" with INITIAL_ADMIN_PASSWORD.');
@@ -138,124 +144,6 @@ export async function initDb() {
   const warm = await Promise.all(Array.from({ length: 3 }, () => pool.getConnection().catch(() => null)));
   warm.forEach((c) => c?.release());
   return DB_NAME;
-}
-
-/** Changes made after the first version of the tables. Each step checks first, so it is safe to run every start. */
-async function migrate(c) {
-  const has = async (table, column) => {
-    const [[r]] = await c.query('SELECT COUNT(*) n FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ? AND (? IS NULL OR COLUMN_NAME = ?)', [table, column, column]);
-    return r.n > 0;
-  };
-  // Accession may be empty ("none yet"), has a prefix/suffix, and its number part is kept for counting
-  if (await has('books', null) && !(await has('books', 'accession_no'))) {
-    await c.query('ALTER TABLE books MODIFY accession VARCHAR(40) NULL, ADD COLUMN accession_no INT UNSIGNED NULL AFTER accession, ADD KEY ix_books_accno (accession_no)');
-    await c.query("UPDATE books SET accession_no = CAST(accession AS UNSIGNED) WHERE accession REGEXP '^[0-9]{1,9}$'");
-  }
-  if (await has('book_edit_log', null) && !(await has('book_edit_log', 'book_id'))) {
-    await c.query('ALTER TABLE book_edit_log ADD COLUMN book_id BIGINT UNSIGNED NULL AFTER id, MODIFY accession VARCHAR(40) NULL, ADD KEY ix_log_book (book_id)');
-    await c.query('UPDATE book_edit_log l JOIN books b ON b.accession = l.accession SET l.book_id = b.id');
-  }
-  if (await has('operator_events', null)) await c.query('ALTER TABLE operator_events MODIFY accession VARCHAR(40) NULL');
-  // Review tables now point to books by id. They were not used before this change; rebuild them only while empty.
-  const old = [];
-  for (const t of ['reviews', 'send_backs', 'ddc_decisions', 'book_flags']) if (await has(t, 'accession')) old.push(t);
-  if (old.length) {
-    for (const t of old) {
-      const [[r]] = await c.query(`SELECT COUNT(*) n FROM \`${t}\``);
-      if (r.n > 0) throw new Error(`Table ${t} has data in the old layout. Move it to book_id by hand before starting.`);
-    }
-    await c.query('DROP VIEW IF EXISTS v_review_queue');
-    for (const t of ['reviews', 'send_backs', 'ddc_decisions', 'book_flags']) if (old.includes(t)) await c.query(`DROP TABLE \`${t}\``);
-  }
-}
-
-/**
- * Changes that need the tables of schema.sql (contractors) to exist first. Safe to run every start.
- * - operators: work basis (through a contractor / own contract / staff) and own pay terms
- * - attendance_days: last keyboard / mouse activity, for the automatic break
- * - settings: auto break wording, full / half day hours for day rates
- */
-async function migrateAfter(c) {
-  const has = async (table, column) => {
-    const [[r]] = await c.query('SELECT COUNT(*) n FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ? AND COLUMN_NAME = ?', [table, column]);
-    return r.n > 0;
-  };
-  if (!(await has('operators', 'engagement'))) {
-    await c.query(`ALTER TABLE operators
-      ADD COLUMN engagement ENUM('contractor','freelance','staff') NOT NULL DEFAULT 'contractor',
-      ADD COLUMN contractor_id INT UNSIGNED NULL,
-      ADD COLUMN pay_type ENUM('per_book','per_day','per_hour') NULL,
-      ADD COLUMN pay_rate DECIMAL(10,2) NULL,
-      ADD CONSTRAINT fk_operators_contractor FOREIGN KEY (contractor_id) REFERENCES contractors (id)`);
-  }
-  // Project-based pay (a fixed amount for the whole project) and the contractor's details
-  const [[pt]] = await c.query("SELECT COLUMN_TYPE t FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'operators' AND COLUMN_NAME = 'pay_type'");
-  if (pt && !String(pt.t).includes("'project'")) {
-    await c.query("ALTER TABLE operators MODIFY pay_type ENUM('per_book','per_day','per_hour','project') NULL");
-    await c.query("ALTER TABLE contractors MODIFY pay_type ENUM('per_book','per_day','per_hour','project') NOT NULL DEFAULT 'per_book'");
-  }
-  if (!(await has('contractors', 'company'))) {
-    await c.query(`ALTER TABLE contractors
-      ADD COLUMN company VARCHAR(150) NULL AFTER phone, ADD COLUMN email VARCHAR(150) NULL AFTER company,
-      ADD COLUMN address VARCHAR(400) NULL AFTER email, ADD COLUMN gstin VARCHAR(15) NULL AFTER address,
-      ADD COLUMN pan VARCHAR(10) NULL AFTER gstin, ADD COLUMN bank_account VARCHAR(30) NULL AFTER pan, ADD COLUMN ifsc VARCHAR(11) NULL AFTER bank_account`);
-  }
-  // Referred by office staff, and the work a person does (data entry / RFID tagging / both)
-  const [[eg]] = await c.query("SELECT COLUMN_TYPE t FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'operators' AND COLUMN_NAME = 'engagement'");
-  if (eg && !String(eg.t).includes("'referral'")) await c.query("ALTER TABLE operators MODIFY engagement ENUM('contractor','referral','freelance','staff') NOT NULL DEFAULT 'contractor'");
-  if (!(await has('operators', 'referred_by'))) {
-    await c.query("ALTER TABLE operators ADD COLUMN referred_by VARCHAR(120) NULL AFTER contractor_id, ADD COLUMN work_role ENUM('entry','tagging','both') NOT NULL DEFAULT 'entry' AFTER referred_by");
-  }
-  // Book cover images (book_images is created by schema.sql)
-  if (!(await has('books', 'cover_image_id'))) {
-    await c.query('ALTER TABLE books ADD COLUMN cover_image_id BIGINT UNSIGNED NULL AFTER supplier, ADD CONSTRAINT fk_books_cover FOREIGN KEY (cover_image_id) REFERENCES book_images (id)');
-  }
-  if (!(await has('book_drafts', 'cover_image_id'))) await c.query('ALTER TABLE book_drafts ADD COLUMN cover_image_id BIGINT UNSIGNED NULL AFTER spell_ignore');
-  // Classification scheme of the class number (DDC, LCC, UDC, CC)
-  if (!(await has('books', 'class_scheme'))) {
-    await c.query("ALTER TABLE books ADD COLUMN class_scheme VARCHAR(5) NULL AFTER keywords");
-  }
-  // Physical copy: with / without CD, CD number, damaged, withdrawn
-  if (!(await has('books', 'has_cd'))) {
-    await c.query(`ALTER TABLE books
-      ADD COLUMN has_cd TINYINT(1) NULL AFTER supplier, ADD COLUMN cd_number VARCHAR(60) NULL AFTER has_cd,
-      ADD COLUMN is_damaged TINYINT(1) NULL AFTER cd_number, ADD COLUMN is_withdrawn TINYINT(1) NULL AFTER is_damaged`);
-  }
-  // Operator address (optional), and contractor photos (optional; an operator's photo is in user_documents, doc_type 'photo')
-  if (!(await has('operators', 'address'))) await c.query('ALTER TABLE operators ADD COLUMN address VARCHAR(400) NULL');
-  await c.query(`CREATE TABLE IF NOT EXISTS contractor_photos (
-    contractor_id INT UNSIGNED NOT NULL PRIMARY KEY,
-    mime_type     VARCHAR(40)  NOT NULL,
-    size_bytes    INT UNSIGNED NOT NULL,
-    data          MEDIUMBLOB   NOT NULL,
-    uploaded_by   VARCHAR(20)  NULL,
-    uploaded_at   DATETIME     NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    CONSTRAINT fk_contractor_photo FOREIGN KEY (contractor_id) REFERENCES contractors (id) ON DELETE CASCADE
-  )`);
-  if (!(await has('attendance_days', 'last_active_at'))) {
-    await c.query('ALTER TABLE attendance_days ADD COLUMN last_active_at DATETIME NULL AFTER idle_seconds');
-  }
-  // Application settings (auto logout, backups) and the last activity of each login (auto logout when idle)
-  await c.query(`CREATE TABLE IF NOT EXISTS app_settings (
-    setting_key VARCHAR(40) NOT NULL PRIMARY KEY,
-    value       JSON        NOT NULL,
-    updated_by  VARCHAR(20) NULL,
-    updated_at  DATETIME    NOT NULL DEFAULT CURRENT_TIMESTAMP
-  )`);
-  if (!(await has('user_sessions', 'last_seen_at'))) {
-    await c.query('ALTER TABLE user_sessions ADD COLUMN last_seen_at DATETIME NULL AFTER expires_at');
-  }
-  // Email reports: the receivers' email addresses, kept with the Gmail sender
-  if (!(await has('email_settings', 'receivers'))) {
-    await c.query('ALTER TABLE email_settings ADD COLUMN receivers VARCHAR(2000) NULL AFTER from_email');
-  }
-  const [[p]] = await c.query('SELECT COUNT(*) n FROM projects WHERE id = 1');
-  if (p.n) {
-    await c.query("UPDATE settings SET label = 'Auto break after no activity for', sub = 'minutes without keyboard or mouse' WHERE project_id = 1 AND setting_key = 'idle' AND label = 'Idle after no save for'");
-    await c.query(`INSERT IGNORE INTO settings (project_id, setting_key, label, sub, value, value_type, sort_order) VALUES
-      (1, 'full_day_hours', 'Full day (day rate) from', 'working hours', '6', 'number', 6),
-      (1, 'half_day_hours', 'Half day (day rate) from', 'working hours', '3', 'number', 7)`);
-  }
 }
 
 const parseJson = (v, fallback) => {
