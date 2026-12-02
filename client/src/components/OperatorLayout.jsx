@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { readerLabel, readerStatus, useReaderStatus } from '../readerAgent.js';
 import { NavLink, Outlet, useLocation, useNavigate } from 'react-router-dom';
-import { api, currentUser, logout, useApi, userId } from '../api.js';
+import { api, clearSession, currentUser, logout, useApi, userId } from '../api.js';
 import { Logo, ToastProvider, useToast } from './ui.jsx';
 import { IconCoffee, IconPower } from './Icons.jsx';
 import EndShiftModal from '../pages/operator/EndShiftModal.jsx';
@@ -21,6 +21,11 @@ function OperatorShell() {
   const [breakSince, setBreakSince] = useState(null);
   const [busy, setBusy] = useState(false);
   const [, tick] = useState(0);
+  // Only operators the admin gave a reader to (Settings > RFID reader) see the reader badge or report reader status
+  const { data: formCfg } = useApi('/form-config');
+  const hasReader = !!formCfg?.tagWriting;
+  const hasReaderRef = useRef(false);
+  hasReaderRef.current = hasReader;
   useEffect(() => { if (data) { setOnBreak(!!data.onBreak); setBreakSince(data.breakSince || null); } }, [data]);
   // Keep the header up to date: figures every minute, the break timer every 20 seconds
   useEffect(() => {
@@ -52,7 +57,7 @@ function OperatorShell() {
         const rs = readerStatus();
         const r = await api.post(`/operator/${id}/activity`, {
           idleSeconds: Math.round((Date.now() - last) / 1000),
-          reader: { agent: rs.agent === 'running', online: rs.agent === 'running' && rs.online, name: rs.reader },
+          ...(hasReaderRef.current ? { reader: { agent: rs.agent === 'running', online: rs.agent === 'running' && rs.online, name: rs.reader } } : {}),
         });
         if (r.state === 'out') { goToLoginRef.current?.('Your shift was ended. Log in again to carry on.'); return; }
         const idle = r.state === 'idle';
@@ -107,7 +112,7 @@ function OperatorShell() {
     if (firstReader.current === readerKey || reader.agent === 'connecting') return;
     firstReader.current = readerKey;
     const id = userId();
-    if (id) api.post(`/operator/${id}/activity`, { idleSeconds: 0, reader: { agent: reader.agent === 'running', online: reader.agent === 'running' && reader.online, name: reader.reader } }).catch(() => {});
+    if (id && hasReader) api.post(`/operator/${id}/activity`, { idleSeconds: 0, reader: { agent: reader.agent === 'running', online: reader.agent === 'running' && reader.online, name: reader.reader } }).catch(() => {});
   }, [readerKey]); // eslint-disable-line react-hooks/exhaustive-deps
 
   return (
@@ -125,7 +130,7 @@ function OperatorShell() {
             <NavLink to="my-attendance">My attendance</NavLink>
           </nav>
           <div className="tools">
-            <span className={`pill pill-${rl.tone} reader-pill`} title={rl.title}><i className={`dot ${rl.tone}`} /> {rl.label}</span>
+            {hasReader && <span className={`pill pill-${rl.tone} reader-pill`} title={rl.title}><i className={`dot ${rl.tone}`} /> {rl.label}</span>}
             <div className="shift-info">{data?.loginTime ? `On shift since ${data.loginTime}` : 'Starting your shift…'}<br /><b>{onBreak ? `On break · ${breakMin} min` : autoBreak ? 'Auto break' : data ? `${data.timeEntering} working` : ''}</b></div>
             <button className={`btn ${onBreak ? 'btn-primary' : ''}`} onClick={() => setBreak(!onBreak)} disabled={busy || !data} title={onBreak ? 'End break and carry on working' : 'Take a break (working time pauses)'}>
               <IconCoffee /> <span className="btn-label">{busy ? 'Please wait…' : onBreak ? 'End break' : 'Take a break'}</span>
@@ -159,7 +164,8 @@ function OperatorShell() {
           <EndShiftModal
             data={data?.shiftEnd}
             onClose={() => setEnding(false)}
-            onEnded={async (msg) => { setEnding(false); toast.success(msg || 'Your shift has ended. See you next time.', { title: 'Shift ended' }); await logout(); navigate('/login', { replace: true }); }}
+            // The end-shift call already ended the shift and the login: go to the login page at once
+            onEnded={() => { clearSession(); navigate('/login', { replace: true }); }}
           />
         )}
       </div>

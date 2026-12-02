@@ -80,7 +80,6 @@ export const defaultConfig = () => ({
   accession: { ...ACCESSION_DEFAULTS },
   panels: structuredClone(PANEL_DEFAULTS),
   isbnLookup: true,
-  tagWriting: false, // RFID reader: after each save, write the accession number to the book's tag
   spellWords: [],
   updatedAt: null,
   updatedBy: null,
@@ -203,7 +202,6 @@ export function sanitizeConfig(input, current = defaultConfig()) {
     accession: cleanAccession(input.accession),
     panels: cleanPanels(input),
     isbnLookup: input.isbnLookup !== false,
-    tagWriting: input.tagWriting === true,
     spellWords: [...new Set((Array.isArray(input.spellWords) ? input.spellWords : []).map((w) => str(w, 60).trim()).filter((w) => /^[\p{L}'’-]+$/u.test(w)))].slice(0, 2000),
     updatedAt: new Date().toISOString(),
     updatedBy: null,

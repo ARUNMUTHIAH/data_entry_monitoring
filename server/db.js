@@ -474,6 +474,24 @@ export async function deleteDraft(draftId, operatorId) {
   await pool.query('DELETE FROM book_drafts WHERE id = ? AND operator_id = ?', [draftNo(draftId), operatorId]);
 }
 
+/* ---------------- RFID tag writing, per operator login ---------------- */
+// Only operators with a reader on their PC are given it (Settings > RFID reader). Read on every tag request,
+// so kept for 30 s; a change by the admin clears it at once.
+const tagWriters = new Map(); // user code -> { on, at }
+export async function canWriteTags(code) {
+  const c = tagWriters.get(code);
+  if (c && Date.now() - c.at < 30000) return c.on;
+  const [rows] = await pool.query('SELECT tag_writing FROM operators WHERE user_code = ?', [code]);
+  const on = !!rows[0]?.tag_writing;
+  tagWriters.set(code, { on, at: Date.now() });
+  return on;
+}
+export async function setTagWriting(code, on) {
+  const [r] = await pool.query('UPDATE operators SET tag_writing = ? WHERE user_code = ?', [on ? 1 : 0, code]);
+  tagWriters.delete(code);
+  return r.affectedRows > 0;
+}
+
 /* ---------------- Form settings ---------------- */
 export async function loadFormConfig() {
   const [rows] = await pool.query('SELECT config FROM form_config WHERE id = 1');

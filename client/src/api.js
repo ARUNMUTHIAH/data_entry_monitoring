@@ -14,6 +14,17 @@ export function clearSession() {
   try { localStorage.removeItem(KEY); } catch { /* storage blocked */ }
 }
 export const currentUser = () => getSession()?.user || null;
+
+// The login is shared by every tab of this browser. When another tab logs in as someone else or logs out,
+// this tab reloads so it shows that user's side, instead of sending the other user's requests from this page.
+if (typeof window !== 'undefined') {
+  window.addEventListener('storage', (e) => {
+    if (e.key !== KEY && e.key !== null) return;
+    let before = null;
+    try { before = JSON.parse(e.oldValue || 'null')?.user?.id ?? null; } catch { /* unreadable */ }
+    if ((currentUser()?.id ?? null) !== before) window.location.replace(currentUser() ? homeFor(currentUser().role) : '/login');
+  });
+}
 /** The logged-in user's ID, e.g. OP-04 or AD-01. */
 export const userId = () => currentUser()?.id || '';
 /** Where each role lands after login. */

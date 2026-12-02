@@ -307,7 +307,7 @@ function OperatorForm({ op, computers, contractors = [], payTypes = [], standard
         {isNew
           ? field('username', <>Username <span className="req">*</span></>, { autoCapitalize: 'none', spellCheck: false, maxLength: 30, placeholder: 'e.g. ravi.k' }, 'Small letters, used to log in.')
           : <div className="small muted" style={{ marginBottom: 10 }}>Username <b className="mono">{op.username}</b> cannot be changed.</div>}
-        {field('password', isNew ? <>Password <span className="req">*</span></> : 'New password', { type: 'password', autoComplete: 'new-password' }, isNew ? 'At least 8 characters. Give it to the operator privately.' : 'Leave empty to keep the current password.')}
+        {field('password', isNew ? <>Password <span className="req">*</span></> : 'New password', { type: 'password', autoComplete: 'new-password' }, isNew ? 'At least 8 characters with a letter and a digit. Give it to the operator privately.' : 'Leave empty to keep the current password.')}
         {field('pc', 'Computer at the site', { list: 'op-pcs', placeholder: 'e.g. SITE-PC-07', maxLength: 30 }, 'Optional.')}
         <datalist id="op-pcs">{computers.map((c) => <option key={c} value={c} />)}</datalist>
         {isNew && (

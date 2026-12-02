@@ -97,14 +97,14 @@ export default function MyAttendance() {
         <div className="card">
           <div className="stat-label">Working time</div>
           <div className="stat-value">{s ? s.entering : '…'}</div>
-          <div className="stat-sub" style={{ marginTop: 8 }}>Breaks and auto breaks not counted</div>
+          <div className="stat-sub" style={{ marginTop: 8 }}>{s?.overtime ? `of which overtime ${s.overtime} · ` : ''}Breaks and auto breaks not counted</div>
         </div>
       </div>
 
       <Card title={data ? `${dayText(data.from)} to ${dayText(data.to)}` : 'Attendance'}>
         {error && <div className="small muted">Could not load: {error}</div>}
         <div className="table-scroll"><table className="table">
-          <thead><tr><th>Date</th><th>Status</th><th>Logged in</th><th>Logged out</th><th>Working time</th><th>Break</th><th>Auto break</th><th className="r">Copies saved</th></tr></thead>
+          <thead><tr><th>Date</th><th>Status</th><th>Logged in</th><th>Logged out</th><th>Working time</th><th title="Working time after the shift end, or on a day off">Overtime</th><th>Break</th><th>Auto break</th><th className="r">Copies saved</th></tr></thead>
           <tbody>
             {pageDays.map((d) => {
               const [label, tone] = STATUS[d.status] || [d.status, 'gray'];
@@ -119,13 +119,14 @@ export default function MyAttendance() {
                       : <span className="muted">{d.onShift ? 'On shift' : '—'}</span>}
                   </td>
                   <td className="bold">{d.entering || <span className="muted">—</span>}</td>
+                  <td className={d.overtime ? 'bold' : 'muted'}>{d.overtime || '—'}</td>
                   <td className="muted">{d.login ? hm(d.breakMin) : '—'}</td>
                   <td className="muted">{d.login ? hm(d.autoBreakMin) : '—'}</td>
                   <td className="r">{d.saved || <span className="muted">0</span>}</td>
                 </tr>
               );
             })}
-            {data && !days.length && <tr><td colSpan={8} className="muted">No days in these dates.</td></tr>}
+            {data && !days.length && <tr><td colSpan={9} className="muted">No days in these dates.</td></tr>}
           </tbody>
         </table></div>
         {days.length > 0 && <Pager page={cur} pages={pages} total={days.length} perPage={perPage} onPage={setPage} onPerPage={setPerPage} />}

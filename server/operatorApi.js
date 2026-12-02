@@ -1,9 +1,10 @@
 // Operator side: login screen facts, My day, breaks, end of shift, sent back to me. All from MySQL.
 import { db, rowToRecord } from './db.js';
-import { getProject, projectCounts, todayAttendance, toggleBreak, endShift, segmentsOf, totals, recordActivity, ensureShiftToday } from './shift.js';
+import { getProject, projectCounts, todayAttendance, toggleBreak, endShift, segmentsOf, totals, recordActivity, ensureShiftToday, overtimeOf, isWorkDay } from './shift.js';
 import { localDate, timeLabel, dayLabel, hourDec, decLabel, dur, sqlLocalDate, sqlLocalHour, timeToDec, addDays, weekdayOf } from './time.js';
 import { FLAG_LABEL } from './workflow.js';
 import { noteReader } from './readers.js';
+import { endSession } from './auth.js';
 
 /** Minutes as text: under an hour "45 min", else "1 h 04 m". */
 const hm = (min) => { const m = Math.max(0, Math.round(min || 0)); return m < 60 ? `${m} min` : `${Math.floor(m / 60)} h ${String(m % 60).padStart(2, '0')} m`; };
@@ -203,20 +204,20 @@ export async function myAttendance(code, { from, to } = {}) {
     if (r.kind) byDay.get(r.work_date).segs.push(r);
   }
   const saved = Object.fromEntries(books.map((b) => [String(b.d instanceof Date ? b.d.toISOString().slice(0, 10) : b.d).slice(0, 10), Number(b.n)]));
-  const workDays = project.shift?.workDays || [];
-  const sum = { present: 0, late: 0, absent: 0, off: 0, leave: 0, entering: 0, lateMinutes: 0 };
+  const sum = { present: 0, late: 0, absent: 0, off: 0, leave: 0, entering: 0, overtime: 0, lateMinutes: 0 };
   const days = [];
   for (let d = end, i = 0; d >= start && i < 400; d = addDays(d, -1), i++) {
     const a = byDay.get(d);
     const wd = weekdayOf(d);
-    const dayOff = workDays.length && !workDays.includes(wd);
+    const dayOff = !isWorkDay(project, d);
     let status;
     if (a && a.status !== 'present') status = a.status; // leave / holiday / absent marked by the admin
     else if (a && a.login_at) status = a.late_minutes > 0 ? 'late' : 'present';
     else if (dayOff) status = 'off';
     else status = d === today ? 'not_yet' : 'absent';
     const t = a ? totals(a.segs) : { entering: 0, break: 0, idle: 0 };
-    if (status === 'present' || status === 'late') { sum.present += 1; sum.entering += t.entering; }
+    const ot = a?.login_at ? overtimeOf(a.segs, project, d) : 0; // after the shift end, or all of a day off
+    if (status === 'present' || status === 'late') { sum.present += 1; sum.entering += t.entering; sum.overtime += ot; }
     if (status === 'late') { sum.late += 1; sum.lateMinutes += a.late_minutes; }
     if (status === 'absent') sum.absent += 1;
     if (status === 'off' || status === 'holiday') sum.off += 1;
@@ -226,11 +227,11 @@ export async function myAttendance(code, { from, to } = {}) {
       login: a?.login_at ? timeLabel(a.login_at) : '', logout: a?.logout_at ? timeLabel(a.logout_at) : '',
       onShift: !!(a?.login_at && !a.logout_at && d === today),
       lateMinutes: a?.late_minutes || 0, leftEarly: !!a?.left_early,
-      entering: a?.login_at ? dur(t.entering) : '', breakMin: Math.round(t.break / 60), autoBreakMin: Math.round(t.idle / 60),
+      entering: a?.login_at ? dur(t.entering) : '', overtime: ot >= 60 ? dur(ot) : '', breakMin: Math.round(t.break / 60), autoBreakMin: Math.round(t.idle / 60),
       saved: saved[d] || 0,
     });
   }
-  return { from: start, to: end, days, summary: { ...sum, entering: dur(sum.entering) } };
+  return { from: start, to: end, days, summary: { ...sum, entering: dur(sum.entering), overtime: sum.overtime >= 60 ? dur(sum.overtime) : '' } };
 }
 
 export function registerOperatorRoutes(app, { wrap }) {
@@ -261,6 +262,9 @@ export function registerOperatorRoutes(app, { wrap }) {
   }));
   app.post('/api/operator/:id/end-shift', wrap(async (req, res) => {
     await endShift(req.params.id, await getProject(), req.body?.note);
+    // The login ends here too, so the screen goes straight to the login page (no second call to /auth/logout,
+    // which would end the shift a second time)
+    await endSession(req.token);
     res.json({ ok: true, logout: timeLabel(new Date()) });
   }));
   // "Ask a question" on a sent-back record: an alert for the admins

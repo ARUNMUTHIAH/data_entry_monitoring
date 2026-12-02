@@ -6,7 +6,6 @@ import EmailReports from './EmailReports.jsx';
 import SecurityBackups from './SecurityBackups.jsx';
 import { Topbar } from '../../components/AdminLayout.jsx';
 import { Card, Loading, Pill, Toggle, useToast } from '../../components/ui.jsx';
-import { readerLabel, useReaderStatus } from '../../readerAgent.js';
 import { ACCESSION_LIMITS, formatAccession, validateAccessionSettings } from '../../../../shared/accession.js';
 
 const TABS = [['general', 'General'], ['form', 'New record form'], ['email', 'Email reports'], ['security', 'Security & backups']];
@@ -318,41 +317,68 @@ function ListsModal({ kind, onClose }) {
   );
 }
 
-/** RFID reader: write the accession number to each book's tag after saving (on / off), and this PC's reader. */
+/** RFID reader: which operator logins have a reader on their PC and write accession numbers to book tags after saving. */
 function RfidReaderCard() {
   const toast = useToast();
   const me = currentUser();
-  const { data: cfg, setData } = useApi('/form-config');
-  const reader = useReaderStatus();
-  const rl = readerLabel(reader);
-  const [busy, setBusy] = useState(false);
-  const on = !!cfg?.tagWriting;
-  const set = async (want) => {
-    setBusy(true);
-    setData({ ...cfg, tagWriting: want });
+  const { data, setData, error } = useApi('/admin/tag-writers');
+  const [busyId, setBusyId] = useState(null);
+  const [query, setQuery] = useState('');
+  const [view, setView] = useState('all');
+  const ops = data?.operators || [];
+  const set = async (op, want) => {
+    setBusyId(op.id);
+    setData({ operators: ops.map((o) => (o.id === op.id ? { ...o, on: want } : o)) });
     try {
-      const r = await api.put('/admin/settings/tag-writing', { on: want });
-      setData((c) => ({ ...c, tagWriting: r.tagWriting }));
-      toast.success(want ? "After each save, operators place the book's tag on the reader and the accession number is written to it." : 'Records are saved as usual, with no tag screen.', { title: `RFID tag writing turned ${want ? 'on' : 'off'}. Change logged against ${me?.name}.` });
+      setData(await api.put(`/admin/tag-writers/${op.id}`, { on: want }));
+      toast.success(want ? `${op.name} places the book's tag on the reader after each save.` : `${op.name} saves records as usual, with no tag screen.`, { title: `RFID reader turned ${want ? 'on' : 'off'} for ${op.name}. Change logged against ${me?.name}.` });
     } catch (e) {
-      setData({ ...cfg, tagWriting: !want });
+      setData({ operators: ops });
       toast.error(e.message, { title: 'Not saved' });
-    } finally { setBusy(false); }
+    } finally { setBusyId(null); }
   };
+  const count = ops.filter((o) => o.on).length;
+  const q = query.trim().toLowerCase();
+  const shown = ops.filter((o) =>
+    (view === 'all' || (view === 'on' ? o.on : !o.on)) &&
+    (!q || `${o.name} ${o.id} ${o.pc || ''}`.toLowerCase().includes(q)));
   return (
-    <Card title="RFID reader" right={<span className={`pill pill-${rl.tone} reader-pill`} title={rl.title}><i className={`dot ${rl.tone}`} /> {rl.label}</span>}>
-      <div className="check-row">
-        <Toggle on={on} onChange={set} disabled={!cfg || busy} title={on ? 'Turn off' : 'Turn on'} />
-        <div>
-          <div className="small bold">Write accession number to the tag</div>
-          <div className="tiny muted" style={{ marginTop: 2, lineHeight: 1.5 }}>
-            {on
-              ? "On: after Save, the operator places the book's tag on the reader. Its accession number is written to the tag (2APL) and the tag is linked to the book. My records shows a Tag button."
-              : 'Off: records are saved as usual. No tag screen after saving, and no Tag button.'}
-          </div>
-        </div>
+    <Card title="RFID reader" right={data ? <span className="tiny muted">{count} of {ops.length} operators</span> : null}>
+      <div className="small bold">Write accession number to the tag</div>
+      <div className="tiny muted" style={{ marginTop: 2, lineHeight: 1.5 }}>
+        Turn on only for operators whose PC has the reader connected and the reader agent running (npm run reader).
+        On: after Save, the operator places the book's tag on the reader and the accession number is written to it.
+        Off: records save as usual, with no tag screen.
       </div>
-      <div className="tiny muted" style={{ marginTop: 6 }}>Each operator PC needs the reader plugged in and the reader agent running (npm run reader). The badge above shows the reader on this PC.</div>
+      {error && <div className="tiny" style={{ marginTop: 8, color: 'var(--red, #c0392b)' }}>{error}</div>}
+      {!data && !error && <div className="tiny muted" style={{ marginTop: 8 }}>Loading…</div>}
+      {data && ops.length === 0 && <div className="tiny muted" style={{ marginTop: 8 }}>No operators yet.</div>}
+      {ops.length > 0 && (
+        <>
+          <div style={{ display: 'flex', gap: 8, marginTop: 12, flexWrap: 'wrap', alignItems: 'center' }}>
+            <input className="fb-input" style={{ flex: '1 1 180px', minWidth: 0 }} placeholder="Search name, ID or PC" value={query} onChange={(e) => setQuery(e.target.value)} />
+            <div className="tabs-pill">
+              {[['all', `All ${ops.length}`], ['on', `On ${count}`], ['off', `Off ${ops.length - count}`]].map(([k, label]) => (
+                <button key={k} className={view === k ? 'on' : ''} onClick={() => setView(k)}>{label}</button>
+              ))}
+            </div>
+          </div>
+          <div style={{ marginTop: 8, maxHeight: 320, overflowY: 'auto', border: '1px solid var(--line, #e5e7eb)', borderRadius: 8 }}>
+            {shown.length === 0 && <div className="tiny muted" style={{ padding: 12 }}>No operators match.</div>}
+            {shown.map((o) => (
+              <div key={o.id} style={{ display: 'flex', alignItems: 'center', gap: 10, padding: '8px 12px', borderBottom: '1px solid var(--line, #eee)' }}>
+                <div style={{ flex: 1, minWidth: 0 }}>
+                  <div className="small bold">{o.name}</div>
+                  <div className="tiny muted">{o.id}{o.pc ? ` · ${o.pc}` : ''}{o.pending ? ' · pending' : ''}</div>
+                </div>
+                <span className="tiny muted">{o.on ? 'On' : 'Off'}</span>
+                <Toggle on={o.on} onChange={(v) => set(o, v)} disabled={busyId === o.id} title={o.on ? 'Turn off' : 'Turn on'} />
+              </div>
+            ))}
+          </div>
+          <div className="tiny muted" style={{ marginTop: 6 }}>Showing {shown.length} of {ops.length}</div>
+        </>
+      )}
     </Card>
   );
 }

@@ -956,3 +956,30 @@ input, select, textarea { max-width: 100%; }
   .backup-now .btn { width: 100%; justify-content: center; }
   .idle-modal .btn { width: 100%; justify-content: center; }
 }
+
+/* ---- Responsive hardening (extra safety nets) ---- */
+html { -webkit-text-size-adjust: 100%; text-size-adjust: 100%; }
+body { overflow-x: hidden; }
+/* pop-ups that set a fixed pixel width never exceed the screen */
+.modal[style*="width"], .forgot-modal, .idle-modal, .tag-writer { max-width: 100%; }
+/* notches / rounded corners on phones */
+.op-header, .topbar { padding-left: max(12px, env(safe-area-inset-left)); padding-right: max(12px, env(safe-area-inset-right)); }
+.page, .op-page { padding-bottom: max(20px, env(safe-area-inset-bottom)); }
+/* three-column forms written in the page: two columns on tablets */
+@media (max-width: 900px) {
+  .fgrid[style*="grid-template-columns"] { grid-template-columns: repeat(2, minmax(0, 1fr)) !important; }
+  .fgrid[style*="grid-template-columns"] > * { grid-column: auto; }
+}
+@media (max-width: 600px) {
+  /* settings rows: label above the box when the line is too narrow */
+  .set-row { flex-wrap: wrap; }
+  .set-input { max-width: 100%; }
+  .legend { gap: 8px 12px; }
+  .seg { max-width: 100%; overflow-x: auto; }
+  .tabs-pill { max-width: 100%; }
+  .pager { justify-content: center; }
+}
+/* very large monitors: keep content from stretching too wide to read */
+@media (min-width: 1800px) {
+  .page, .op-page { max-width: 1700px; margin-left: auto; margin-right: auto; }
+}

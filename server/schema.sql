@@ -125,6 +125,7 @@ CREATE TABLE IF NOT EXISTS operators (
   contractor_id  INT UNSIGNED NULL,
   referred_by    VARCHAR(120) NULL,                       -- office staff member who referred this person
   work_role      ENUM('entry','tagging','both') NOT NULL DEFAULT 'entry',
+  tag_writing    TINYINT(1)   NOT NULL DEFAULT 0,          -- may write accession numbers to RFID tags (has a reader)
   pay_type       ENUM('per_book','per_day','per_hour','project') NULL,
   pay_rate       DECIMAL(10,2) NULL,
   CONSTRAINT fk_operators_user       FOREIGN KEY (user_code)     REFERENCES users (code) ON UPDATE CASCADE,

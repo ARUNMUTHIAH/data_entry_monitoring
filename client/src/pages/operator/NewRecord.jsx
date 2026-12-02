@@ -233,17 +233,21 @@ export default function NewRecord() {
   const accessionMode = () => {
     if (noAcc) return 'none';
     if (editing) {
-      if (manual && accTouched) return 'manual';
+      // Editing a saved record: a typed accession is used in either mode (the server checks it is not on another book)
+      if (accTouched && values.accession !== (editInfo?.acc || '')) return 'manual';
       return editAccMode;
     }
-    return manual && accTouched ? 'manual' : 'next';
+    // New record: a number the operator typed over the suggestion is used in either mode (the server checks it is free)
+    return accTouched && values.accession !== nextAcc ? 'manual' : 'next';
   };
 
   // Checks run as they type (debounced)
   useEffect(() => {
     if (!config) return undefined;
     clearTimeout(timer.current);
-    timer.current = setTimeout(() => { api.post('/checks', { fields: full, ignore, selfKeys }).then(setResult).catch(() => {}); }, 300);
+    // Remember which ISBN the checks were for, so a class number suggested for the previous book is not used for a new one
+    const forIsbn = cleanIsbn(full.isbn);
+    timer.current = setTimeout(() => { api.post('/checks', { fields: full, ignore, selfKeys }).then((r) => setResult({ ...r, forIsbn })).catch(() => {}); }, 300);
     return () => clearTimeout(timer.current);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [full, ignore, config, applyToBatch]);
@@ -269,7 +273,7 @@ export default function NewRecord() {
     const isbn = cleanIsbn(values.isbn);
     if (!isbnValid(isbn) || autoClassFor.current === isbn) return;
     const sch = schemeOf(values, config);
-    const sug = result?.suggestion;
+    const sug = result?.forIsbn === isbn ? result.suggestion : null;
     const num = sch === 'DDC' ? (sug?.source === 'catalogue' ? sug.number : '') : (classInfo?.classes?.[sch] || '');
     if (!num) return;
     // A drop-down (e.g. Department) takes only one of its options
@@ -285,7 +289,7 @@ export default function NewRecord() {
   const foundClass = () => {
     if (!config) return '';
     const sch = schemeOf(values, config);
-    const sug = result?.suggestion;
+    const sug = result?.forIsbn === cleanIsbn(values.isbn) ? result.suggestion : null;
     return (sch === 'DDC' && sug?.source === 'catalogue' ? sug.number : '') || classInfo?.classes?.[sch] || classMemo.current[sch] || '';
   };
 
@@ -348,16 +352,41 @@ export default function NewRecord() {
       return;
     }
     set(field, value);
+    // A class number suggestion the operator accepted is still the system's value: a new ISBN replaces it
+    if (field === 'ddc') autoKeys.current.add('ddc');
+  };
+
+  /**
+   * A new ISBN is a different book. The class number, book number and call number always start again (an empty
+   * book number / call number box is made by the system, so they follow the new book at once). Other fields the
+   * previous lookup filled are emptied; the lookup then fills them from the new book.
+   */
+  const NUMBER_KEYS = new Set(['ddc', 'bookNumber', 'callNumber']);
+  const clearLookedUp = (next) => {
+    for (const fd of config.fields) {
+      const k = fd.key;
+      const isNumber = NUMBER_KEYS.has(k) || fd.auto === 'bookNumber' || fd.auto === 'callNumber';
+      if (!isNumber && (NO_LOOKUP.has(k) || fd.auto || fd.readOnly || !autoKeys.current.has(k))) continue;
+      next[k] = isNumber && k !== 'ddc' ? '' : (fd.defaultValue ?? '');
+      autoKeys.current.delete(k);
+    }
   };
   const blur = (k) => setTouched((t) => (t.has(k) ? t : new Set(t).add(k)));
 
   async function runLookup(isbnIn) {
     const isbn = cleanIsbn(isbnIn ?? values.isbn);
     if (!isbnValid(isbn)) { setLookup({ state: 'none', note: 'Type or scan a valid ISBN first.' }); return; }
+    const prevIsbn = lastLooked.current;
     lastLooked.current = isbn;
     setLookup({ state: 'busy' });
+    // A different book: the class numbers found for the previous ISBN no longer apply
+    // (The first ISBN on a form keeps what the operator typed before it; only a change of ISBN starts again.)
+    // Only on a new record: editing a saved record keeps its fields as they were.
+    const newBook = !editing && !!prevIsbn && prevIsbn !== isbn;
+    if (newBook) { classMemo.current = {}; setClassInfo(null); }
     try {
       const r = await api.get(`/isbn/${isbn}`);
+      if (cleanIsbn(lastLooked.current) !== isbn) return; // the ISBN was changed again while this lookup ran
       const c = fromLookup(r.cover);
       setFoundCover(c);
       setCoverState((cur) => {
@@ -365,18 +394,34 @@ export default function NewRecord() {
         if (cur?.auto || c) coverChanged.current = true;
         return c;
       });
-      if (!r.found) { setLookup({ state: 'none', note: r.note, looked: true }); return; }
+      if (!r.found) {
+        // Nothing found for the new ISBN: the previous book's details (and the call number made from them) are cleared
+        if (newBook) {
+          setValues((cur) => {
+            const next = { ...cur };
+            clearLookedUp(next);
+            followNumbers({ ...next }, next, config, { auto: autoKeys.current });
+            return next;
+          });
+        }
+        setLookup({ state: 'none', note: r.note, looked: true });
+        return;
+      }
       const fromCatalogue = /this catalogue/.test(r.source || '');
       setClassInfo(!fromCatalogue && r.book?.classes ? { classes: r.book.classes, sources: r.book.classSource || {} } : null);
       const filled = [];
       setValues((cur) => {
         const next = { ...cur };
+        // A new ISBN: what the previous lookup filled is emptied first, so a value the new book does not have
+        // (most often its class number, and with it the call number) is not left from the previous book
+        if (newBook) clearLookedUp(next);
+        const before = { ...next }; // book number / call number follow from here (empty after a new ISBN)
         const book = { ...r.book };
         // An earlier copy in this catalogue gives its own scheme; take it first, so the class number matches it
         const schemeFd = config.fields.find((f) => f.key === 'classScheme');
         if (fromCatalogue && book.classScheme && schemeFd?.visible) {
-          const replaceable = !isFilled(cur.classScheme) || autoKeys.current.has('classScheme') || cur.classScheme === schemeFd.defaultValue;
-          if (replaceable && cur.classScheme !== book.classScheme && schemeFd.options.includes(book.classScheme)) {
+          const replaceable = !isFilled(next.classScheme) || autoKeys.current.has('classScheme') || next.classScheme === schemeFd.defaultValue;
+          if (replaceable && next.classScheme !== book.classScheme && schemeFd.options.includes(book.classScheme)) {
             next.classScheme = book.classScheme; autoKeys.current.add('classScheme'); filled.push(schemeFd.label);
           }
         }
@@ -401,16 +446,17 @@ export default function NewRecord() {
           if (fd.type === 'checkbox' && !fromCatalogue) continue; // tick boxes describe this copy; only an earlier copy can tell
           const val = lookupValue(fd, book);
           if (!val) continue;
-          // Never overwrite what the operator typed. Replace only empty fields, defaults, or values from an earlier lookup.
-          const replaceable = !isFilled(cur[k]) || autoKeys.current.has(k) || (cur[k] === fd.defaultValue);
-          if (!replaceable || cur[k] === val) continue;
+          // A new ISBN reloads every field from the new book. Looking up the same ISBN again never overwrites what the
+          // operator typed: only empty fields, defaults, or values from an earlier lookup are replaced.
+          const replaceable = newBook || !isFilled(next[k]) || autoKeys.current.has(k) || (next[k] === fd.defaultValue);
+          if (!replaceable || next[k] === val) continue;
           next[k] = val;
           autoKeys.current.add(k);
           filled.push(fd.label);
         }
         // Book number and call number: made from what was just filled (author, class number), unless the operator
         // typed their own. They stay editable.
-        for (const k of followNumbers(cur, next, config, { auto: autoKeys.current })) {
+        for (const k of followNumbers(newBook ? before : cur, next, config, { auto: autoKeys.current })) {
           const fd = config.fields.find((f) => f.key === k);
           if (fd?.visible) filled.push(fd.label);
         }
@@ -563,7 +609,7 @@ export default function NewRecord() {
       if (e.data?.errors?.accession) setAccError(e.data.errors.accession);
       if (e.data?.code === 'ACCESSION_TAKEN') {
         // Another computer used the number: refresh the suggestion from the database
-        api.get('/records/next-accession').then((n) => { setNextAcc(n.accession); setNextNo(n.number); if (manual && !accTouched) setValues((v) => ({ ...v, accession: n.accession })); }).catch(() => {});
+        api.get('/records/next-accession').then((n) => { setNextAcc(n.accession); setNextNo(n.number); if (!accTouched) setValues((v) => ({ ...v, accession: n.accession })); }).catch(() => {});
       }
       if (e.data?.code === 'RFID_TAKEN') {
         // Mark the rows whose tag is on another book
@@ -597,13 +643,14 @@ export default function NewRecord() {
   if (!config) return <div className="op-page"><div className="card muted">Loading…</div></div>;
 
   // Accession numbers this save will use (shown before saving)
-  const startNo = manual && accTouched ? typedAcc?.number : nextNo;
+  const startNo = accTouched ? typedAcc?.number : nextNo;
   const planned = noAcc ? []
-    : (manual && accTouched && typedAcc && typedAcc.number === null) ? [typedAcc.text]
+    : (accTouched && typedAcc && typedAcc.number === null) ? [typedAcc.text]
       : Number.isInteger(startNo) ? accessionRange(startNo, copies, fmt) : [];
   const accFrom = planned[0] || '';
   const accTo = !editing && planned.length > 1 ? planned[planned.length - 1] : null;
-  const accUnlocked = manual && !noAcc;
+  // The accession can always be typed or corrected (editing: unless "Give next number" is on).
+  const accUnlocked = !noAcc && (editing ? editAccMode !== 'next' : true);
   let accDisplay;
   if (noAcc) accDisplay = 'None yet';
   else if (!accUnlocked) {
@@ -642,10 +689,13 @@ export default function NewRecord() {
   // Small controls on the accession field
   const accAddon = (() => {
     if (!accField) return null;
+    if (editing && accTouched && values.accession !== (editInfo?.acc || '')) {
+      return <button type="button" className="link-btn" onClick={() => { setValues((v) => ({ ...v, accession: editInfo?.acc || '' })); setAccTouched(false); setAccError(null); }}>Undo ({editInfo?.acc || 'none'})</button>;
+    }
     if (accUnlocked && accTouched && nextAcc && values.accession !== nextAcc) {
       return <button type="button" className="link-btn" onClick={() => { setValues((v) => ({ ...v, accession: nextAcc })); setAccTouched(false); setAccError(null); }}>Use next ({nextAcc})</button>;
     }
-    if (editing && !manual && !editInfo?.acc && !noAcc) {
+    if (editing && !editInfo?.acc && !noAcc && !values.accession) {
       return editAccMode === 'next'
         ? <button type="button" className="link-btn" onClick={() => setEditAccMode('keep')}>Undo</button>
         : <button type="button" className="link-btn" onClick={() => setEditAccMode('next')}>Give next number</button>;
@@ -670,7 +720,7 @@ export default function NewRecord() {
               {noAcc ? 'No accession number yet'
                 : !accFrom ? (manual ? 'Type the accession number' : 'Accession number')
                   : accTo ? `Accession ${accFrom} to ${accTo} · ${copies} copies`
-                    : manual && accTouched ? `Accession ${accFrom} · typed` : `Accession ${accFrom} · next in the register`}
+                    : accTouched && values.accession !== nextAcc ? `Accession ${accFrom} · typed` : `Accession ${accFrom} · next in the register`}
             </span>}
         </div>
         <div className="row small">
@@ -731,7 +781,7 @@ export default function NewRecord() {
               Saving <b>{copies} copies</b> of this book.{' '}
               {noAcc ? 'They are saved without accession numbers.'
                 : planned.length === copies
-                  ? <>Each copy gets the next accession number: <span className="mono">{planned.slice(0, 6).join(', ')}{copies > 6 ? ` … ${accTo}` : ''}</span>{!(manual && accTouched) && <span className="muted"> (checked again against the database when you save)</span>}</>
+                  ? <>Each copy gets the next accession number: <span className="mono">{planned.slice(0, 6).join(', ')}{copies > 6 ? ` … ${accTo}` : ''}</span>{!accTouched && <span className="muted"> (checked again against the database when you save)</span>}</>
                   : 'Type a number as the accession, so each copy can get the next number.'}
             </div>
           )}

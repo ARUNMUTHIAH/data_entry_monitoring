@@ -9,9 +9,9 @@ const ampm = (h) => `${((h + 11) % 12) + 1} ${h >= 12 ? 'pm' : 'am'}`;
 /** How a day is counted, in the order it happens. Colours match the timeline. */
 function HowCounted({ idleMinutes }) {
   const steps = [
-    { cls: 'start', t: 'Login', s: 'the day starts; after "late after" it is a late start' },
-    { cls: 'e', t: 'Working', s: 'logged in and using the keyboard or mouse. Only this is working hours' },
-    { cls: 'b', t: 'Break', s: 'the operator pressed "Take a break"' },
+    { cls: 'start', t: 'Login', s: 'after "late after" it is a late start. Time before the shift start is not counted' },
+    { cls: 'e', t: 'Working', s: 'logged in and using the keyboard or mouse. Only this is working hours; after the shift end (or on a day off) it is overtime' },
+    { cls: 'b', t: 'Break', s: 'the lunch time (by itself), or "Take a break"' },
     { cls: 'i', t: 'Auto break', s: `no keyboard or mouse for ${idleMinutes} min. Marked by the system, ends at the next key press` },
     { cls: 'start', t: 'Logout', s: 'End shift. If they forget, the day closes at their last activity' },
   ];
@@ -74,14 +74,14 @@ export default function Attendance() {
               <thead>
                 <tr>
                   <th>Operator</th><th>Now</th><th>Login</th><th>Logout</th>
-                  <th className="r">Working</th><th className="r">Break</th><th className="r">Auto break</th>
+                  <th className="r">Working</th><th className="r" title="Working time after the shift end, or on a day off">Overtime</th><th className="r">Break</th><th className="r">Auto break</th>
                   <th style={{ minWidth: 300 }}>
                     <div className="tl-axis">{TICKS.map((h, i) => <span key={h} style={{ left: `${pos(h)}%` }}>{i === 0 || h === 12 ? ampm(h) : ((h + 11) % 12) + 1}</span>)}</div>
                   </th>
                 </tr>
               </thead>
               <tbody>
-                {data.people.length === 0 && <tr><td colSpan={8} className="muted">No active operators. Add them under Operators.</td></tr>}
+                {data.people.length === 0 && <tr><td colSpan={9} className="muted">No active operators. Add them under Operators.</td></tr>}
                 {data.people.map((r) => (
                   <Fragment key={r.id}>
                     <tr className={`clickable ${open === r.id ? 'hl' : ''}`} onClick={() => setOpen(open === r.id ? null : r.id)}>
@@ -93,6 +93,7 @@ export default function Attendance() {
                         {r.autoClosed && <div className="tiny muted">no logout</div>}
                       </td>
                       <td className="r bold">{r.work}</td>
+                      <td className={`r ${r.overtimeSec >= 60 ? 'bold' : 'muted'}`}>{r.overtime}</td>
                       <td className="r">{r.breaks}</td>
                       <td className="r">{r.autoBreak}</td>
                       <td>
@@ -104,7 +105,7 @@ export default function Attendance() {
                     </tr>
                     {open === r.id && (
                       <tr className="att-detail">
-                        <td colSpan={8}>
+                        <td colSpan={9}>
                           {r.blocks.length === 0 ? <span className="muted small">{r.status.key === 'absent' ? 'Did not log in on this working day.' : 'No time recorded on this day.'}</span> : (
                             <div className="att-blocks">
                               {r.blocks.map((b, i) => (
@@ -114,6 +115,7 @@ export default function Attendance() {
                           )}
                           <div className="tiny muted" style={{ marginTop: 8 }}>
                             In office {r.inOffice} = working {r.work} + break {r.breaks} + auto break {r.autoBreak}.
+                            {r.overtimeSec >= 60 ? ` Of the working time, ${r.overtime} is overtime.` : ''}
                             {r.lateMin ? ` Started ${r.lateMin} min late.` : ''}{r.note ? ` Note: ${r.note}` : ''}
                           </div>
                         </td>

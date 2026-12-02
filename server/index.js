@@ -161,7 +161,10 @@ async function ownRecord(req, res) {
 // Book cover images (fetched through the encrypted channel and shown from a blob: address)
 app.get('/api/images/:id', requireRole('admin', 'operator'), wrap(async (req, res) => sendImage(req.params.id, res)));
 
-app.get('/api/form-config', requireRole('admin', 'operator'), (_req, res) => res.json(getConfig()));
+// tagWriting: this login may write accession numbers to RFID tags (given per operator in Settings > RFID reader)
+app.get('/api/form-config', requireRole('admin', 'operator'), wrap(async (req, res) => {
+  res.json({ ...getConfig(), tagWriting: req.user.role === 'operator' && await store.canWriteTags(req.user.id) });
+}));
 app.put('/api/admin/form-config', wrap(async (req, res) => {
   // Check the settings exactly as the admin sent them, so nothing is silently changed
   const problems = validateConfig(req.body || {});
@@ -169,12 +172,6 @@ app.put('/api/admin/form-config', wrap(async (req, res) => {
   let next;
   try { next = sanitizeConfig(req.body, getConfig()); } catch (e) { return res.status(400).json({ error: e.message }); }
   res.json(await saveConfig(next, req.user.name));
-}));
-// Settings > General > RFID reader: write the accession number to the book's tag after each save
-app.put('/api/admin/settings/tag-writing', wrap(async (req, res) => {
-  const on = req.body?.on === true;
-  const next = await saveConfig({ ...getConfig(), tagWriting: on, updatedAt: new Date().toISOString() }, req.user.name);
-  res.json({ tagWriting: !!next.tagWriting });
 }));
 /* Settings > Security: auto logout after this many hours with no keyboard or mouse (0 = never) */
 app.get('/api/admin/security', (_req, res) => res.json(appSetting('security')));
@@ -226,9 +223,11 @@ app.get('/api/records/next-accession', wrap(async (_req, res) => {
 }));
 /* RFID tags, read from the tag reader for each copy. A tag can be on one book only. */
 const rfidField = () => getConfig().fields.find((f) => f.auto === 'rfid');
-// With tag writing on, the tag is placed on the reader right after saving (and linked then), so it is not needed to save
-const tagWriting = () => !!getConfig().tagWriting;
-const rfidRequired = () => !!(rfidField()?.visible && rfidField().required) && !tagWriting();
+// Tag writing is given per operator login (only people with a reader). For them the tag is placed on the reader
+// right after saving (and linked then), so it is not needed to save.
+const tagWriting = (req) => store.canWriteTags(req.user.id);
+const NO_TAG_WRITING = 'Writing tags is not given to your login. The admin can give it in Settings > RFID reader.';
+const rfidRequired = (writer) => !!(rfidField()?.visible && rfidField().required) && !writer;
 const rfidErr = (res, msg, extra = {}) => res.status(400).json({ error: msg, errors: { rfid: msg }, ...extra });
 const usedByText = (o) => `${o.acc ? `accession ${o.acc}` : 'a record without accession number'}${o.title ? ` (${o.title})` : ''}`;
 const rfidTaken = (res, owners) => res.status(409).json({
@@ -237,7 +236,7 @@ const rfidTaken = (res, owners) => res.status(409).json({
 });
 
 /** The tags sent for `count` copies -> { tags: [tag | null] } or { error }. */
-function readTags(list, count) {
+function readTags(list, count, writer) {
   const tags = Array.from({ length: count }, (_, i) => cleanTag(Array.isArray(list) ? list[i] : ''));
   for (let i = 0; i < count; i++) {
     if (!tags[i]) continue;
@@ -247,7 +246,7 @@ function readTags(list, count) {
     if (j < i) return { error: `Copy ${j + 1} and copy ${i + 1} have the same RFID tag. Each copy needs its own tag.` };
   }
   const read = tags.filter(Boolean).length;
-  if (rfidRequired() && read < count) {
+  if (rfidRequired(writer) && read < count) {
     return { error: count > 1 ? `Read the RFID tag of every copy before saving (${read} of ${count} read).` : 'Read the RFID tag before saving.' };
   }
   return { tags: tags.map((t) => t || null) };
@@ -264,7 +263,7 @@ app.get('/api/records/rfid-check', wrap(async (req, res) => {
 
 // Tag writing (My records > Tag, and after saving a new record): may the accession number go on this tag?
 app.get('/api/records/:key/tag-check', wrap(async (req, res) => {
-  if (!tagWriting()) return res.status(400).json({ error: 'Writing tags is turned off. The admin can turn it on in Settings > RFID reader.' });
+  if (!(await tagWriting(req))) return res.status(403).json({ error: NO_TAG_WRITING });
   const tag = cleanTag(req.query.tag);
   const problem = tagProblem(tag);
   if (problem) return res.status(400).json({ error: problem });
@@ -280,7 +279,7 @@ app.get('/api/records/:key/tag-check', wrap(async (req, res) => {
 }));
 // My records > Tag: the accession number was written to the tag and read back
 app.post('/api/records/:key/tag-written', wrap(async (req, res) => {
-  if (!tagWriting()) return res.status(400).json({ error: 'Writing tags is turned off. The admin can turn it on in Settings > RFID reader.' });
+  if (!(await tagWriting(req))) return res.status(403).json({ error: NO_TAG_WRITING });
   const r = await ownRecord(req, res);
   if (!r) return;
   if (r.draft || !r.acc) return res.status(400).json({ error: 'This record has no accession number.' });
@@ -353,8 +352,8 @@ function accessionPlan({ mode, value, quantity, editing = false, hasAccession = 
     return { plan: { kind: 'none' } };
   }
   if (mode === 'manual') {
-    // Never allowed: the number always comes from the database counter, so it can never be a duplicate
-    if (fmt.mode !== 'manual') return { error: 'Accession numbers are given automatically and cannot be typed. Save again to use the next free number.' };
+    // A typed number is allowed in either mode (new record or correcting a saved one); allocate() refuses a number
+    // already on another book.
     const parsed = parseAccession(value, fmt);
     if (!parsed) return required ? { error: `${accField().label} is mandatory.` } : { plan: { kind: 'none' } };
     if (parsed.number === null && quantity > 1) return { error: `Type a number to save ${quantity} copies, so each copy can get the next number.` };
@@ -415,7 +414,7 @@ app.post('/api/records', wrap(async (req, res) => {
 
   const ap = accessionPlan({ mode: accessionMode, value: accession, quantity });
   if (ap.error) return accErr(res, ap.error);
-  const rt = readTags(rfids, quantity);
+  const rt = readTags(rfids, quantity, await tagWriting(req));
   if (rt.error) return rfidErr(res, rt.error);
   // The database is far away (~0.2 s a round trip), so work that does not depend on each other runs at the same time:
   // the checks (duplicates), whether the tags are on other books, and keeping the book image
@@ -473,16 +472,17 @@ async function editRecord(req, res, opts = {}) {
   const ignore = textList(ignoreIn);
   // The RFID tag of this copy: left as it is when not sent, '' removes it, a tag number replaces it
   let rfid;
+  const writer = await tagWriting(req);
   if (rfidIn !== undefined && rfidIn !== null) {
     rfid = cleanTag(rfidIn) || null;
-    if (!rfid && rfidRequired()) return rfidErr(res, 'Read the RFID tag before saving.');
+    if (!rfid && rfidRequired(writer)) return rfidErr(res, 'Read the RFID tag before saving.');
     if (rfid) {
       const p = tagProblem(rfid);
       if (p) return rfidErr(res, p);
       const owners = await store.rfidOwners([rfid], [r.key]);
       if (owners.length) return rfidTaken(res, owners);
     }
-  } else if (!r.rfid && rfidRequired() && !opts.resubmit) {
+  } else if (!r.rfid && rfidRequired(writer) && !opts.resubmit) {
     return rfidErr(res, 'This copy has no RFID tag yet. Read its tag before saving.');
   }
   // The accession of this copy: keep it, change it (manual mode), give the next number, or leave it empty

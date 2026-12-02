@@ -1,25 +1,39 @@
 // Login, sessions and passwords, stored in MySQL.
 // Passwords: scrypt with a random salt ("scrypt$<salt>$<hash>"). Session tokens are stored as SHA-256 hashes.
 import crypto from 'node:crypto';
+import { promisify } from 'node:util';
 import { db } from './db.js';
 import { idleLogoutMinutes } from './appSettings.js';
 
 const SESSION_HOURS = 14;
+const scrypt = promisify(crypto.scrypt);
 const sha256 = (s) => crypto.createHash('sha256').update(s).digest('hex');
 
 export function hashPassword(pw) {
   const salt = crypto.randomBytes(16).toString('hex');
   return `scrypt$${salt}$${crypto.scryptSync(String(pw), salt, 32).toString('hex')}`;
 }
-export function checkPassword(pw, stored) {
+// Async (runs on the thread pool): many people logging in at once must not freeze the server for everyone else
+export async function checkPassword(pw, stored) {
   const [kind, salt, hash] = String(stored || '').split('$');
   if (kind !== 'scrypt' || !salt || !hash) return false;
-  const got = crypto.scryptSync(String(pw), salt, 32);
+  const got = await scrypt(String(pw), salt, 32);
   const want = Buffer.from(hash, 'hex');
   return want.length === got.length && crypto.timingSafeEqual(got, want);
 }
 
 const DUMMY_HASH = hashPassword(crypto.randomBytes(16).toString('hex'));
+
+const COMMON = new Set(['password', 'password1', 'password123', '12345678', '123456789', '1234567890', 'qwerty123', 'qwertyuiop', 'iloveyou', 'admin123', 'admin1234', 'welcome1', 'welcome123', 'letmein123', 'change-me-now', 'changeme', 'abc12345', '11111111', '00000000']);
+/** Password rules for a new or changed password: returns a message, or '' when it is acceptable. */
+export function passwordProblem(pw, username = '') {
+  const p = String(pw || '');
+  if (p.length < 8 || p.length > 200) return 'The password needs 8 to 200 characters.';
+  if (!/[A-Za-z]/.test(p) || !/\d/.test(p)) return 'The password needs at least one letter and one digit.';
+  if (COMMON.has(p.toLowerCase())) return 'That password is too easy to guess. Choose another.';
+  if (username && p.toLowerCase().includes(String(username).toLowerCase())) return 'The password must not contain the username.';
+  return '';
+}
 
 /** The user as the app sees it (no password hash). */
 export async function loadUser(code) {
@@ -37,8 +51,8 @@ export async function loadUser(code) {
 export async function verifyLogin(username, password) {
   const [[u]] = await db().query('SELECT code, password_hash, status FROM users WHERE username = ?', [String(username || '').trim().toLowerCase()]);
   // An unknown username takes as long as a wrong password, so timing does not tell which usernames exist
-  if (!u) { checkPassword(password, DUMMY_HASH); throw new Error('Wrong username or password.'); }
-  if (!checkPassword(password, u.password_hash)) throw new Error('Wrong username or password.');
+  if (!u) { await checkPassword(password, DUMMY_HASH); throw new Error('Wrong username or password.'); }
+  if (!(await checkPassword(password, u.password_hash))) throw new Error('Wrong username or password.');
   if (u.status !== 'active') throw new Error('This login is not active yet. Ask the admin to activate it.');
   return loadUser(u.code);
 }

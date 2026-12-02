@@ -1,13 +1,13 @@
 // Admin side. Every number on these screens is calculated from MySQL; nothing is stored twice.
-import { db, rowToRecord, COLUMNS, isCustomKey, customColumnOf } from './db.js';
+import { db, rowToRecord, COLUMNS, isCustomKey, customColumnOf, setTagWriting } from './db.js';
 import { getConfig } from './formConfig.js';
 import { derivedNumbers } from '../shared/classification.js';
-import { getProject, projectCounts, segmentsOf, totals, projectDays } from './shift.js';
+import { getProject, projectCounts, segmentsOf, totals, projectDays, overtimeOf, isWorkDay } from './shift.js';
 import { localDate, timeLabel, hourDec, decLabel, dur, dayMonth, shortDay, addDays, daysBetween, timeToDec, sqlLocalDate, sqlLocalHour, TZ_OFFSET, nowLabel, weekdayOf } from './time.js';
 import { FLAG_LABEL, FLAG_TABS } from './workflow.js';
 import { loadRefData } from './refdata.js';
 import { readerOf } from './readers.js';
-import { hashPassword, revokeUserSessions, forgetUser } from './auth.js';
+import { hashPassword, passwordProblem, revokeUserSessions, forgetUser } from './auth.js';
 import { csvCell, contentMatches, decodeBase64 } from './security.js';
 import { REPORTS, report, reportCsv } from './reports.js';
 import { BASIS_COLS, BASIS_JOIN, basisOf, readBasis, listContractors, saveContractor, payDue, payDueCsv, approvePayments, cancelPayment, getRates, saveRates, ensureRates, PAY_TYPES, ENGAGEMENTS, WORK_ROLES } from './pay.js';
@@ -233,9 +233,9 @@ async function hourly(date) {
 const KIND = {
   entering: { code: 'e', label: 'Working' },
   break: { code: 'b', label: 'Break' },
-  lunch: { code: 'b', label: 'Break' },
+  lunch: { code: 'b', label: 'Lunch' },
   idle: { code: 'i', label: 'Auto break (no activity)' },
-  away: { code: 'n', label: 'Away' },
+  away: { code: 'n', label: 'Before the shift start (not counted)' },
 };
 const durOr = (sec) => (sec >= 60 ? dur(sec) : '—');
 const segSec = (x) => Math.max(0, ((x.ended_at ? new Date(x.ended_at) : new Date()) - new Date(x.started_at)) / 1000);
@@ -245,7 +245,7 @@ async function attendance(date) {
   const d = date && /^\d{4}-\d{2}-\d{2}$/.test(date) && date <= p.today ? date : p.today;
   const live = d === p.today;
   const sh = p.shift;
-  const workDay = !sh || sh.workDays.includes(weekdayOf(d));
+  const workDay = isWorkDay(p, d);
   const ops = await activeOperators();
   const atts = await q('SELECT * FROM attendance_days WHERE work_date = ?', [d]);
   const segs = await segmentsOf(atts.map((a) => a.id));
@@ -260,17 +260,21 @@ async function attendance(date) {
     if (!a) status = live ? { key: 'none', label: 'Not logged in', tone: 'gray' } : workDay ? { key: 'absent', label: 'Absent', tone: 'red' } : { key: 'off', label: 'Day off', tone: 'gray' };
     else if (a.logout_at) status = { key: 'out', label: 'Logged out', tone: 'gray' };
     else if (!live) status = { key: 'out', label: 'No logout', tone: 'amber' };
-    else if (open?.kind === 'break' || open?.kind === 'lunch') status = { key: 'break', label: 'On break', tone: 'amber' };
+    else if (open?.kind === 'away') status = { key: 'early', label: 'Shift not started', tone: 'gray' };
+    else if (open?.kind === 'lunch') status = { key: 'break', label: 'Lunch', tone: 'amber' };
+    else if (open?.kind === 'break') status = { key: 'break', label: 'On break', tone: 'amber' };
     else if (open?.kind === 'idle') status = { key: 'idle', label: 'Auto break', tone: 'gray' };
     else status = { key: 'work', label: 'Working', tone: 'green' };
-    const endAt = a?.logout_at ? new Date(a.logout_at) : live && a ? new Date() : null;
-    const inOffice = a && endAt ? (endAt - new Date(a.login_at)) / 1000 : 0;
+    // Time in office from the shift start (time logged in before the start is not counted)
+    const inOffice = a ? t.entering + t.break + t.idle : 0;
+    const ot = a ? overtimeOf(s, p, d) : 0; // after the shift end, or all of a day off
     return {
       id: o.id, name: o.name, basis: basisOf(o).label, status,
       login: a ? timeLabel(a.login_at) : '—', loginLate: !!a?.late_minutes, lateMin: a?.late_minutes || 0,
       logout: !a ? '—' : a.logout_at ? timeLabel(a.logout_at) : live ? 'still in' : '—', logoutEarly: !!a?.left_early,
       autoClosed: /^No logout/.test(a?.end_note || ''), note: a?.end_note || '',
       workSec: Math.round(t.entering), breakSec: Math.round(t.break), idleSec: Math.round(t.idle),
+      overtimeSec: Math.round(ot), overtime: durOr(ot),
       work: durOr(t.entering), breaks: durOr(t.break), autoBreak: durOr(t.idle), inOffice: durOr(inOffice),
       segs: s.map((x) => [hourDec(x.started_at), x.ended_at ? hourDec(x.ended_at) : nowDec, KIND[x.kind]?.code || 'e']),
       blocks: s.filter((x) => segSec(x) >= 30).map((x) => ({
@@ -322,7 +326,7 @@ async function attendance(date) {
       late: late.length,
       lateNote: late.map((r) => `${r.name} ${r.login} (${r.lateMin} min)`).join(' · ') || 'nobody late',
       work: durOr(workTotal),
-      workNote: inToday.length ? `average ${durOr(workTotal / inToday.length)} a person` : 'nobody worked',
+      workNote: (inToday.length ? `average ${durOr(workTotal / inToday.length)} a person` : 'nobody worked') + (sum('overtimeSec') >= 60 ? ` · overtime ${dur(sum('overtimeSec'))}` : ''),
       breaks: durOr(sum('breakSec') + sum('idleSec')),
       breaksNote: `break ${durOr(sum('breakSec'))} · auto break ${durOr(sum('idleSec'))}`,
     },
@@ -747,7 +751,7 @@ async function addOperator(user, body) {
   if (name.length > 120) throw bad('The name can have at most 120 characters.');
   const mobile = cleanMobile(body?.mobile);
   if (!USERNAME.test(username)) throw bad('Username: 3 to 30 small letters or digits, starting with a letter.');
-  if (password.length < 8 || password.length > 200) throw bad('The password needs 8 to 200 characters.');
+  { const pp = passwordProblem(password, username); if (pp) throw bad(pp); }
   const doc = readDocument(body?.addressProof);
   const photo = readPhoto(body?.photo); // optional
   const address = optText(body?.address, 400) ?? null; // optional
@@ -795,7 +799,7 @@ async function updateOperator(user, code, body) {
     const other = await mobileTaken(change.phone, code);
     if (other) throw bad(`This mobile number is already used by ${other}.`);
   }
-  if (body.password) { if (String(body.password).length < 8 || String(body.password).length > 200) throw bad('The password needs 8 to 200 characters.'); change.password_hash = hashPassword(body.password); }
+  if (body.password) { const pp = passwordProblem(body.password); if (pp) throw bad(pp); change.password_hash = hashPassword(body.password); }
   const doc = readDocument(body.addressProof);
   const photo = readPhoto(body.photo);
   const address = optText(body.address, 400); // undefined = not sent, keep it
@@ -981,6 +985,20 @@ export function registerAdminRoutes(app, { wrap, requireRole }) {
     await audit(req.user, 'check.toggle', 'quality_check', req.params.key, undefined, { on: !!req.body?.on });
     await loadRefData();
     res.json({ ok: true });
+  });
+  // Settings > RFID reader: which operator logins may write accession numbers to tags (only people with a reader on their PC)
+  const tagWriters = async () => ({
+    operators: (await q(`SELECT u.code id, u.full_name name, u.status, c.code pc, o.tag_writing on_ FROM users u
+      JOIN operators o ON o.user_code = u.code LEFT JOIN computers c ON c.id = o.computer_id
+      WHERE u.role = 'operator' AND u.status <> 'disabled' ORDER BY u.full_name`))
+      .map((r) => ({ id: r.id, name: r.name, pc: r.pc || '', pending: r.status === 'pending', on: !!r.on_ })),
+  });
+  get('/api/admin/tag-writers', async (_req, res) => res.json(await tagWriters()));
+  put('/api/admin/tag-writers/:id', async (req, res) => {
+    const on = req.body?.on === true;
+    if (!(await setTagWriting(req.params.id, on))) return res.status(404).json({ error: 'Operator not found.' });
+    await audit(req.user, 'tag_writing.toggle', 'operator', req.params.id, undefined, { on });
+    res.json(await tagWriters());
   });
   get('/api/admin/operators', async (_req, res) => res.json(await listOperators()));
   get('/api/admin/operators/:id/address-proof', async (req, res) => sendAddressProof(req.params.id, res));

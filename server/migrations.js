@@ -107,6 +107,15 @@ export async function migrateAfter(c) {
   if (!(await has('user_sessions', 'last_seen_at'))) {
     await c.query('ALTER TABLE user_sessions ADD COLUMN last_seen_at DATETIME NULL AFTER expires_at');
   }
+  // RFID tag writing is given per operator login (only people with a reader on their PC), not to everyone.
+  // Carried over once: if it was on for everyone (old form setting), every operator keeps it.
+  if (!(await has('operators', 'tag_writing'))) {
+    await c.query('ALTER TABLE operators ADD COLUMN tag_writing TINYINT(1) NOT NULL DEFAULT 0 AFTER work_role');
+    const [[fc]] = await c.query('SELECT config FROM form_config WHERE id = 1').catch(() => [[null]]);
+    let wasOn = false;
+    try { wasOn = !!fc && (typeof fc.config === 'string' ? JSON.parse(fc.config) : fc.config)?.tagWriting === true; } catch { /* unreadable: leave off */ }
+    if (wasOn) await c.query('UPDATE operators SET tag_writing = 1');
+  }
   // Email reports: the receivers' email addresses, kept with the Gmail sender
   if (!(await has('email_settings', 'receivers'))) {
     await c.query('ALTER TABLE email_settings ADD COLUMN receivers VARCHAR(2000) NULL AFTER from_email');
