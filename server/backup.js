@@ -1,6 +1,6 @@
 // Database backups: a complete copy of every table (and view) as a compressed SQL file (.sql.gz), written by the
 // app itself (no mysqldump needed). Made by the admin ("Back up now") or automatically on a schedule
-// (Settings > Backups). Files are kept in server/storage/backups (or BACKUP_DIR); automatic ones beyond the number
+// (Settings > Backups). Files are kept in the folder chosen there (default server/storage/backups, or BACKUP_DIR); automatic ones beyond the number
 // to keep are removed, the oldest first. Manual backups are kept until the admin deletes them.
 //
 // Restore (by a technician): gunzip -c backup-….sql.gz | mysql -h <host> -u <user> -p <database>
@@ -14,7 +14,9 @@ import { appSetting, saveAppSetting } from './appSettings.js';
 import { localDate, localToDate, addDays, weekdayOf, TZ } from './time.js';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
-export const BACKUP_DIR = path.resolve(process.env.BACKUP_DIR || path.join(here, 'storage', 'backups'));
+export const DEFAULT_BACKUP_DIR = path.resolve(process.env.BACKUP_DIR || path.join(here, 'storage', 'backups'));
+/** The folder backups are saved in: the one chosen in Settings > Backups, or the default. */
+export const backupDir = () => (appSetting('backup').folder ? path.resolve(appSetting('backup').folder) : DEFAULT_BACKUP_DIR);
 const NAME = /^backup-(\d{4}-\d{2}-\d{2})_(\d{2})-(\d{2})-(\d{2})-(manual|auto)\.sql\.gz$/;
 const WEEKDAYS = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
 const bad = (msg, status = 400) => Object.assign(new Error(msg), { status });
@@ -97,6 +99,7 @@ const stamp = (d = new Date()) => {
 export async function runBackup(kind, user) {
   if (running) throw bad('A backup is already being made. Wait for it to finish.', 409);
   running = { kind, by: user?.name || 'Automatic', startedAt: new Date().toISOString() };
+  const BACKUP_DIR = backupDir();
   fs.mkdirSync(BACKUP_DIR, { recursive: true });
   const name = `backup-${stamp()}-${kind}.sql.gz`;
   const tmp = path.join(BACKUP_DIR, `${name}.part`);
@@ -124,6 +127,7 @@ const logAudit = (user, action, id, value) => db().query('INSERT INTO audit_log 
 
 /* ---------------- Listing, download, delete ---------------- */
 export function listBackups() {
+  const BACKUP_DIR = backupDir();
   let names = [];
   try { names = fs.readdirSync(BACKUP_DIR); } catch { return []; }
   return names.filter((n) => NAME.test(n)).map((n) => {
@@ -137,6 +141,7 @@ export function listBackups() {
 export function backupPath(name) {
   const n = String(name || '');
   if (!NAME.test(n)) throw bad('Backup not found.', 404);
+  const BACKUP_DIR = backupDir();
   const p = path.join(BACKUP_DIR, n);
   if (path.dirname(p) !== BACKUP_DIR || !fs.existsSync(p)) throw bad('Backup not found.', 404);
   return p;
@@ -153,7 +158,7 @@ function prune() {
   const keep = Math.max(1, Number(appSetting('backup').keep) || 14);
   const autos = listBackups().filter((b) => b.kind === 'auto');
   for (const b of autos.slice(keep)) {
-    try { fs.rmSync(path.join(BACKUP_DIR, b.name)); console.log(`Old automatic backup removed: ${b.name}`); } catch (e) { console.error('Backup cleanup:', e.message); }
+    try { fs.rmSync(path.join(backupDir(), b.name)); console.log(`Old automatic backup removed: ${b.name}`); } catch (e) { console.error('Backup cleanup:', e.message); }
   }
 }
 
@@ -203,9 +208,21 @@ export function backupOverview() {
   return {
     settings: s, files, running, last: lastResult,
     next: next ? next.toISOString() : null,
-    folder: BACKUP_DIR,
+    folder: backupDir(), defaultFolder: DEFAULT_BACKUP_DIR,
     totalSize: files.reduce((n, f) => n + f.size, 0),
   };
+}
+
+/** A folder on the server for backups: a full path, made if missing, that the app can write to. Returns it resolved. */
+function checkFolder(raw) {
+  if (!path.isAbsolute(raw)) throw bad('Backup folder: give the full path on the server, e.g. D:\\Backups.');
+  const dir = path.resolve(raw);
+  try {
+    fs.mkdirSync(dir, { recursive: true });
+    const test = path.join(dir, `.write-test-${process.pid}`);
+    fs.writeFileSync(test, 'ok'); fs.rmSync(test);
+  } catch (e) { throw bad(`Backup folder: cannot save in ${dir} (${e.code || e.message}).`); }
+  return dir;
 }
 
 export async function saveBackupSettings(body = {}, user) {
@@ -215,11 +232,13 @@ export async function saveBackupSettings(body = {}, user) {
     time: String(body.time || ''),
     weekday: String(body.weekday || 'Sun'),
     keep: Number(body.keep),
+    folder: String(body.folder ?? appSetting('backup').folder ?? '').trim(),
   };
   if (body.frequency && !['daily', 'weekly'].includes(body.frequency)) throw bad('Choose every day or every week.');
   if (!TIME.test(s.time)) throw bad('Time: choose a time such as 21:00.');
   if (!WEEKDAYS.includes(s.weekday)) throw bad('Choose the day of the week.');
   if (!Number.isInteger(s.keep) || s.keep < 1 || s.keep > 365) throw bad('Keep: a whole number of backups from 1 to 365.');
+  if (s.folder) s.folder = checkFolder(s.folder);
   const saved = await saveAppSetting('backup', s, user?.id);
   await logAudit(user, 'backup.settings', null, saved);
   prune();

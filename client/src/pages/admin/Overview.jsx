@@ -66,7 +66,7 @@ export default function Overview() {
           <Card title="Team today" right="Red row: right first time under 90%">
             {team.length === 0 && <div className="empty-note">No active operators. Add them in Settings.</div>}
             <div className="table-scroll"><table className="table">
-              <thead><tr><th>Operator</th><th>Now</th><th>Logged in</th><th className="r">Time entering</th><th className="r">Records</th><th className="r">Per hour</th><th className="r">Right first time</th><th className="r">Flagged</th><th>Card reader</th></tr></thead>
+              <thead><tr><th>Operator</th><th>Now</th><th>Logged in</th><th className="r">Time entering</th><th className="r">Records</th><th className="r">Books / hour</th><th className="r">Error-free %</th><th className="r">Flagged</th><th>Card reader</th></tr></thead>
               <tbody>
                 {team.map((t) => (
                   <tr key={t.name} className={t.rft !== null && t.rft < 90 ? 'hl' : ''}>

@@ -3,6 +3,7 @@ import { api, useApi } from '../../api.js';
 import { Topbar } from '../../components/AdminLayout.jsx';
 import { DownloadLink, Loading, Pill, SecureImg, noEnterSave, useToast } from '../../components/ui.jsx';
 import { shrinkPhoto } from '../../components/BookImage.jsx';
+import { PASSWORD_RULES, passwordProblem, passwordScore } from '../../../../shared/password.js';
 
 const STATUS = { active: ['green', 'Active'], pending: ['amber', 'Pending'], disabled: ['gray', 'Disabled'] };
 const DOC_ACCEPT = 'image/jpeg,image/png,image/webp,application/pdf';
@@ -157,7 +158,7 @@ function OperatorList({ tabs }) {
                   </td>
                   <td className="mono">{fmtMobile(o.mobile)}{o.mobile && !/^[6-9]\d{9}$/.test(o.mobile) && <div className="tiny" style={{ color: 'var(--amber)', fontFamily: 'var(--font)' }}>not valid, edit to fix</div>}</td>
                   <td className="mono">{o.username}</td>
-                  <td><div className="small">{o.basis?.label || '—'}{o.basis?.workRole && o.basis.workRole !== 'entry' && <> <Pill tone="amber">{o.basis.workRoleLabel}</Pill></>}</div><div className="tiny muted">{o.basis?.terms?.label === 'Not set' ? (o.basis?.engagement === 'staff' ? 'On payroll' : 'Pay not set') : `${o.basis?.terms?.label}${o.basis?.terms?.from === 'contractor' ? ' (contractor terms)' : ''}`}{o.pc ? ` · ${o.pc}` : ''}</div></td>
+                  <td><div className="small">{o.basis?.label || '—'}{o.basis?.workRole && o.basis.workRole !== 'entry' && <> <Pill tone="amber">{o.basis.workRoleLabel}</Pill></>}</div><div className="tiny muted">{o.basis?.terms?.label === 'Not set' ? (o.basis?.engagement === 'staff' ? 'On payroll' : 'Pay not set') : `${o.basis?.terms?.label}${o.basis?.terms?.from === 'contractor' ? ' (contractor terms)' : ''}`}</div></td>
                   <td>{o.addressProof ? <DownloadLink className="link-btn" url={proofUrl(o.id)} newTab>View ({o.addressProof.type === 'application/pdf' ? 'PDF' : 'photo'})</DownloadLink> : <span className="muted">Not given</span>}</td>
                   <td><Pill tone={STATUS[o.status][0]}>{STATUS[o.status][1]}</Pill></td>
                   <td className="r">{o.records}</td>
@@ -171,7 +172,7 @@ function OperatorList({ tabs }) {
               ))}
             </tbody>
           </table></div>
-          <div className="tiny muted" style={{ marginTop: 10 }}>A new operator starts as Pending unless you tick "Activate the login now". Operators log in with their username and password.</div>
+          <div className="tiny muted" style={{ marginTop: 10 }}>A new operator can log in as soon as you save. Use Disable to stop a login. Operators log in with their username and password.</div>
         </div>
       </div>
       {editing && (
@@ -197,7 +198,7 @@ function OperatorForm({ op, computers, contractors = [], payTypes = [], standard
   const isNew = !op;
   const b = op?.basis || {};
   const [v, setV] = useState({
-    name: op?.name || '', mobile: mobileDigits(op?.mobile), username: op?.username || '', password: '', pc: op?.pc || '', active: false, address: op?.address || '',
+    name: op?.name || '', mobile: mobileDigits(op?.mobile), username: op?.username || '', password: '', pc: op?.pc || '', active: true /* a new login works at once */, address: op?.address || '',
     engagement: b.engagement || 'contractor', referredBy: b.referredBy || '', workRole: b.workRole || 'entry', contractorId: b.contractorId ? String(b.contractorId) : '', payType: b.payType || '', payRate: b.payRate === '' || b.payRate == null ? '' : String(b.payRate),
   });
   const [proof, setProof] = useState(null); // { name, type, size, data } picked now
@@ -216,8 +217,9 @@ function OperatorForm({ op, computers, contractors = [], payTypes = [], standard
     if (mErr) e.mobile = mErr;
     if (isNew) {
       if (!/^[a-z][a-z0-9._-]{2,29}$/.test(v.username.trim().toLowerCase())) e.username = '3 to 30 small letters or digits, starting with a letter.';
-      if (v.password.length < 8) e.password = 'At least 8 characters.';
-    } else if (v.password && v.password.length < 8) e.password = 'At least 8 characters, or leave it empty to keep the old one.';
+      const pp = passwordProblem(v.password, v.username.trim());
+      if (pp) e.password = v.password ? pp : 'Enter a password.';
+    } else if (v.password) { const pp = passwordProblem(v.password); if (pp) e.password = `${pp} Or leave it empty to keep the old one.`; }
     // Empty rate = the standard rate (Contractor payment > Standard rates)
     if (v.payType && v.payRate === '' && !(standardRates[v.payType] > 0)) e.payRate = 'No standard rate for this yet. Enter a rate, or set it in Contractor payment > Standard rates.';
     else if (v.payType && v.payRate !== '' && !(Number(v.payRate) > 0)) e.payRate = v.payType === 'project' ? 'Enter the amount for the whole project.' : 'Enter the rate in rupees.';
@@ -247,7 +249,7 @@ function OperatorForm({ op, computers, contractors = [], payTypes = [], standard
     try {
       if (isNew) {
         await api.post('/admin/operators', { ...v, username: v.username.trim().toLowerCase(), contractorId: v.engagement === 'contractor' ? v.contractorId : '', referredBy: v.engagement === 'referral' ? v.referredBy : '', addressProof: proof, ...photoBody(photo) });
-        onSaved(v.active ? `${v.name} can log in now as "${v.username.trim().toLowerCase()}".` : `${v.name} is added as Pending. Activate the login when you are ready.`, 'Operator created');
+        onSaved(`${v.name} can log in now as "${v.username.trim().toLowerCase()}".`, 'Operator created');
       } else {
         const body = { name: v.name, mobile: v.mobile, pc: v.pc, engagement: v.engagement, contractorId: v.engagement === 'contractor' ? v.contractorId : '', referredBy: v.engagement === 'referral' ? v.referredBy : '', workRole: v.workRole, payType: v.payType, payRate: v.payRate, address: v.address, ...photoBody(photo) };
         if (v.password) body.password = v.password;
@@ -307,15 +309,10 @@ function OperatorForm({ op, computers, contractors = [], payTypes = [], standard
         {isNew
           ? field('username', <>Username <span className="req">*</span></>, { autoCapitalize: 'none', spellCheck: false, maxLength: 30, placeholder: 'e.g. ravi.k' }, 'Small letters, used to log in.')
           : <div className="small muted" style={{ marginBottom: 10 }}>Username <b className="mono">{op.username}</b> cannot be changed.</div>}
-        {field('password', isNew ? <>Password <span className="req">*</span></> : 'New password', { type: 'password', autoComplete: 'new-password' }, isNew ? 'At least 8 characters with a letter and a digit. Give it to the operator privately.' : 'Leave empty to keep the current password.')}
-        {field('pc', 'Computer at the site', { list: 'op-pcs', placeholder: 'e.g. SITE-PC-07', maxLength: 30 }, 'Optional.')}
-        <datalist id="op-pcs">{computers.map((c) => <option key={c} value={c} />)}</datalist>
-        {isNew && (
-          <label className="row small" style={{ gap: 6, cursor: 'pointer' }}>
-            <input type="checkbox" checked={v.active} onChange={(e) => setV({ ...v, active: e.target.checked })} />
-            Activate the login now (approval received)
-          </label>
-        )}
+        <PasswordField
+          label={isNew ? <>Password <span className="req">*</span></> : 'New password'}
+          value={v.password} onChange={set('password')} error={errors.password}
+          hint={isNew ? 'Give it to the operator privately.' : 'Leave empty to keep the current password.'} />
 
         </div>
         <div className="modal-col">
@@ -553,6 +550,38 @@ function ContractorForm({ c, payTypes, standardRates = {}, onClose, onSaved }) {
           </span>
         </div>
       </form>
+    </div>
+  );
+}
+
+const STRENGTH = [['', ''], ['Very weak', 'var(--red)'], ['Weak', 'var(--red)'], ['Fair', 'var(--amber)'], ['Good', 'var(--amber)'], ['Strong', 'var(--green)']];
+
+/** Password box with show/hide, a strength bar and the rules ticked as they are met. */
+function PasswordField({ label, value, onChange, error, hint }) {
+  const [show, setShow] = useState(false);
+  const score = passwordScore(value);
+  const [word, color] = STRENGTH[score];
+  return (
+    <div className={`fld ${error ? 'red' : ''}`} style={{ marginBottom: 10 }}>
+      <label htmlFor="op-password"><span>{label}</span></label>
+      <div className="pw-wrap">
+        <input id="op-password" type={show ? 'text' : 'password'} autoComplete="new-password" spellCheck={false} autoCapitalize="none"
+          maxLength={200} value={value} onChange={onChange} />
+        <button type="button" className="btn btn-sm btn-ghost pw-eye" onClick={() => setShow((x) => !x)} aria-label={show ? 'Hide password' : 'Show password'}>{show ? 'Hide' : 'Show'}</button>
+      </div>
+      {value && (
+        <div className="pw-meter" aria-live="polite">
+          <div className="pw-bar"><span style={{ width: `${(score / PASSWORD_RULES.length) * 100}%`, background: color }} /></div>
+          <span className="tiny bold" style={{ color }}>{word}</span>
+        </div>
+      )}
+      <ul className="pw-rules">
+        {PASSWORD_RULES.map((r) => {
+          const ok = r.test(value || '');
+          return <li key={r.key} className={ok ? 'ok' : ''}>{ok ? '✓' : '○'} {r.text}</li>;
+        })}
+      </ul>
+      {error ? <div className="msg">{error}</div> : hint ? <div className="msg help">{hint}</div> : null}
     </div>
   );
 }

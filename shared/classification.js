@@ -115,7 +115,8 @@ export const surname3 = (author) => String(author || '').split(',')[0].replace(/
 /** The book number the system makes for a record. The same for every classification scheme. */
 export function bookNumberFrom(values, style = 'surname3') {
   if (typeof values !== 'object' || values === null) values = { author: values };
-  if (style !== 'cutter') return surname3(values.author);
+  // No author (an edited book, a report): the title is the main entry, so its first word gives the letters
+  if (style !== 'cutter') return surname3(values.author) || lettersOnly(String(values.title || '').trim().replace(ARTICLES, '')).slice(0, 3).toUpperCase();
   const cutter = lcCutter(entryWord(values.author, values.title));
   return cutter ? cutter + (values.author ? workMark(values.title) : '') : '';
 }

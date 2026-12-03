@@ -42,8 +42,8 @@ const operators = () => q(`SELECT u.code id, u.full_name name, u.status, o.daily
 const workDays = (f, t) => q(
   `SELECT a.operator_code id, a.work_date d, a.login_at, a.logout_at, a.late_minutes, a.left_early, a.end_note,
           COALESCE(SUM(CASE WHEN s.kind = 'entering' THEN TIMESTAMPDIFF(SECOND, s.started_at, COALESCE(s.ended_at, UTC_TIMESTAMP())) END), 0) work,
-          COALESCE(SUM(CASE WHEN s.kind IN ('break','lunch') THEN TIMESTAMPDIFF(SECOND, s.started_at, COALESCE(s.ended_at, UTC_TIMESTAMP())) END), 0) brk,
-          COALESCE(SUM(CASE WHEN s.kind = 'idle' THEN TIMESTAMPDIFF(SECOND, s.started_at, COALESCE(s.ended_at, UTC_TIMESTAMP())) END), 0) idle
+          COALESCE(SUM(CASE WHEN s.kind IN ('break','lunch','idle') THEN TIMESTAMPDIFF(SECOND, s.started_at, COALESCE(s.ended_at, UTC_TIMESTAMP())) END), 0) brk,
+          0 idle
    FROM attendance_days a LEFT JOIN activity_segments s ON s.attendance_id = a.id
    WHERE a.work_date BETWEEN ? AND ? AND a.login_at IS NOT NULL AND a.status = 'present'
    GROUP BY a.id`, [f, t]);
@@ -78,14 +78,16 @@ async function work(P) {
   T.perHour = T.work >= 600 ? Math.round((T.entered / (T.work / 3600)) * 10) / 10 : null;
   return {
     columns: [
-      { key: 'name', label: 'Operator' }, { key: 'basis', label: 'Work basis' }, { key: 'days', label: 'Days worked', type: 'int' },
-      { key: 'work', label: 'Working hours', type: 'hours' }, { key: 'entered', label: 'Books entered', type: 'int' },
-      { key: 'accepted', label: 'Accepted', type: 'int' }, { key: 'flagged', label: 'Flagged', type: 'int' },
-      { key: 'rft', label: 'Right first time', type: 'pct', good: 95 }, { key: 'perHour', label: 'Books per hour', type: 'dec' },
+      { key: 'name', label: 'Operator name' }, { key: 'basis', label: 'Employment type' }, { key: 'days', label: 'Days present', type: 'int' },
+      { key: 'work', label: 'Active work hours', type: 'hours' }, { key: 'entered', label: 'Books entered', type: 'int' },
+      { key: 'accepted', label: 'Approved by reviewer', type: 'int' }, { key: 'flagged', label: 'Books with errors', type: 'int' },
+      { key: 'rft', label: 'Error-free %', type: 'pct', good: 95 }, { key: 'perHour', label: 'Speed (books / hour)', type: 'dec' },
     ],
     rows, total: T,
-    notes: ['Working hours count only time at the keyboard: break and auto break are not included.',
-      '"Accepted" = books entered in this period that are accepted now. "Right first time" = books saved with no flag.'],
+    notes: ['Employment type = how the person works with us (through a contractor, office referral, own contract or company staff).',
+      'Active work hours = time actually spent entering books. Breaks are not counted.',
+      'Approved by reviewer = books entered in this period that the reviewer has accepted. Books with errors = books a check flagged when saved.',
+      'Error-free % = share of books saved with no error at all (goal 95%). Speed = books entered for each active work hour.'],
   };
 }
 
@@ -112,8 +114,8 @@ async function daily(P) {
   T.met = counted ? `${metDays} of ${counted} days` : '—';
   return {
     columns: [
-      { key: 'date', label: 'Date' }, { key: 'present', label: 'Operators present', type: 'int' }, { key: 'work', label: 'Working hours', type: 'hours' },
-      { key: 'entered', label: 'Books entered', type: 'int' }, { key: 'accepted', label: 'Accepted', type: 'int' }, { key: 'flagged', label: 'Flagged', type: 'int' },
+      { key: 'date', label: 'Date' }, { key: 'present', label: 'Operators present', type: 'int' }, { key: 'work', label: 'Active work hours', type: 'hours' },
+      { key: 'entered', label: 'Books entered', type: 'int' }, { key: 'accepted', label: 'Approved by reviewer', type: 'int' }, { key: 'flagged', label: 'Books with errors', type: 'int' },
       { key: 'target', label: 'Target', type: 'int' }, { key: 'met', label: 'Target met?' },
     ],
     rows, total: T,
@@ -150,11 +152,11 @@ async function attendance(P) {
       { key: 'name', label: 'Operator' }, { key: 'workingDays', label: 'Working days', type: 'int' }, { key: 'present', label: 'Present', type: 'int' },
       { key: 'absent', label: 'Absent', type: 'int', warn: true }, { key: 'late', label: 'Late days', type: 'int', warn: true }, { key: 'lateMin', label: 'Late minutes', type: 'int' },
       { key: 'avgLogin', label: 'Average login', type: 'time' }, { key: 'leftEarly', label: 'Left early', type: 'int', warn: true }, { key: 'noLogout', label: 'No logout', type: 'int', warn: true },
-      { key: 'work', label: 'Working hours', type: 'hours' }, { key: 'brk', label: 'Break', type: 'hours' }, { key: 'idle', label: 'Auto break', type: 'hours' },
+      { key: 'work', label: 'Working hours', type: 'hours' }, { key: 'brk', label: 'Break', type: 'hours' },
     ],
     rows, total: T,
     notes: ['Working days = shift days in the period from the day the person joined (days off are not counted). Red = present on less than 80% of them.',
-      'Auto break = time with no keyboard or mouse for the idle limit. "No logout" = the day was closed by the system at the last activity.'],
+      '"No logout" = the day was closed by the system at the last activity.'],
   };
 }
 
@@ -188,7 +190,7 @@ async function quality(P) {
   T.rft = pct(sumOf(books, 'clean'), T.entered);
   return {
     columns: [
-      { key: 'name', label: 'Operator' }, { key: 'entered', label: 'Books entered', type: 'int' }, { key: 'rft', label: 'Right first time', type: 'pct', good: 95 },
+      { key: 'name', label: 'Operator name' }, { key: 'entered', label: 'Books entered', type: 'int' }, { key: 'rft', label: 'Error-free %', type: 'pct', good: 95 },
       ...FLAG_COLS.map((k) => ({ key: k, label: FLAG_LABEL[k] || k, type: 'int', warn: true })),
       { key: 'other', label: 'Other', type: 'int' }, { key: 'sentBack', label: 'Sent back', type: 'int', warn: true }, { key: 'waiting', label: 'Not fixed yet', type: 'int', warn: true },
       { key: 'most', label: 'Most common mistake' },

@@ -8,12 +8,12 @@ import { getConfig, saveConfig, resetConfig, sanitizeConfig, initFormConfig, val
 import { validateQuantity } from '../shared/formRules.js';
 import { lookupIsbn, isbnValid, toIsbn13, cleanIsbn } from './isbnLookup.js';
 import * as store from './db.js';
-import { accessionSettings, parseAccession, validateAccessionSettings } from '../shared/accession.js';
+import { accessionSettings, parseAccession, validateAccessionSettings, accessionRange } from '../shared/accession.js';
 import { cleanTag, tagProblem } from '../shared/rfid.js';
 import { derivedNumbers } from '../shared/classification.js';
 import { loadRefData, enabledChecks } from './refdata.js';
 import { verifyLogin, createSession, sessionUser, endSession } from './auth.js';
-import { getProject, startShift, endShift, sweepAttendance } from './shift.js';
+import { getProject, startShift, endShift, sweepAttendance, breakNow } from './shift.js';
 import { afterSave, planNewSave, writeNewSaveRows, logSaveEvent } from './workflow.js';
 import { timeLabel, localDate } from './time.js';
 import { registerOperatorRoutes } from './operatorApi.js';
@@ -92,8 +92,8 @@ app.post('/api/files/ticket', requireRole('admin', 'operator'), createTicket);
 app.get('/api/auth/me', requireRole('admin', 'operator'), (req, res) => res.json({ user: req.user }));
 // Auto logout when idle (Settings > Security): the screen asks how long, and ends the login itself
 app.get('/api/session-policy', requireRole('admin', 'operator'), (_req, res) => res.json({ idleLogoutMinutes: idleLogoutMinutes() }));
-// Ended because nobody used the screen: only the login ends. An operator's shift is not ended here: the quiet time
-// already counts as auto break, and logging in again carries on the same day.
+// Ended because nobody used the screen: only the login ends. An operator's shift is not ended here: logging in
+// again carries on the same day.
 app.post('/api/auth/idle-logout', wrap(async (req, res) => {
   await endSession(req.token);
   res.json({ ok: true });
@@ -261,6 +261,24 @@ app.get('/api/records/rfid-check', wrap(async (req, res) => {
   res.json(owner ? { tag, ok: false, problem: `Already on ${usedByText(owner)}.`, usedBy: owner } : { tag, ok: true });
 }));
 
+// While the operator types an accession number: is it (or, for several copies, any number in the run) already saved?
+// ?value=<typed>&quantity=<copies>&except=<record key> when editing. The save checks again inside its transaction.
+app.get('/api/records/accession-check', wrap(async (req, res) => {
+  const fmt = accFmt();
+  const value = String(req.query.value ?? '').slice(0, 100);
+  const parsed = parseAccession(value, fmt);
+  if (!parsed) return res.json({ value, ok: true });
+  const q = Math.min(getConfig().maxQuantity || 1, Math.max(1, Math.round(Number(req.query.quantity) || 1)));
+  const list = parsed.number === null ? [parsed.text] : accessionRange(parsed.number, q, fmt);
+  const owners = await store.accessionOwners(list, req.query.except ? [req.query.except] : []);
+  if (!owners.length) return res.json({ value, ok: true });
+  const o = owners[0];
+  const problem = owners.length > 1
+    ? `${owners.length} of these accession numbers are already used (${owners.slice(0, 3).map((x) => x.acc).join(', ')}${owners.length > 3 ? ' …' : ''}).`
+    : `Accession ${o.acc} is already used${o.title ? ` on "${o.title}"` : ''}.`;
+  res.json({ value, ok: false, problem, taken: owners.map((x) => x.acc) });
+}));
+
 // Tag writing (My records > Tag, and after saving a new record): may the accession number go on this tag?
 app.get('/api/records/:key/tag-check', wrap(async (req, res) => {
   if (!(await tagWriting(req))) return res.status(403).json({ error: NO_TAG_WRITING });
@@ -272,10 +290,10 @@ app.get('/api/records/:key/tag-check', wrap(async (req, res) => {
   if (!r) return;
   if (r.draft) return res.status(400).json({ error: 'Save the record first. A draft has no accession number.' });
   if (!r.acc) return res.status(400).json({ error: 'This record has no accession number yet. Add it with Edit first.' });
-  // The tag placed becomes the book's tag: a different tag the book had before is replaced
+  // The tag placed becomes the book's tag: a different tag the book had before is replaced. A tag that still carries
+  // another book's number is overwritten with this one (the tag is reused), and is taken off that book when written.
   const [owner] = owners;
-  if (owner) return res.status(409).json({ error: `This tag is already on ${usedByText(owner)}. Use a new tag.`, code: 'RFID_TAKEN' });
-  res.json({ ok: true, tag, accession: r.acc, replaces: r.rfid && r.rfid !== tag ? r.rfid : null });
+  res.json({ ok: true, tag, accession: r.acc, replaces: r.rfid && r.rfid !== tag ? r.rfid : null, takesFrom: owner ? { acc: owner.acc, title: owner.title } : null });
 }));
 // My records > Tag: the accession number was written to the tag and read back
 app.post('/api/records/:key/tag-written', wrap(async (req, res) => {
@@ -286,15 +304,13 @@ app.post('/api/records/:key/tag-written', wrap(async (req, res) => {
   const tag = cleanTag(req.body?.tag);
   const problem = tagProblem(tag);
   if (problem) return res.status(400).json({ error: problem });
-  // Checked just before writing (tag-check); the database's unique tag index still refuses a tag on another book
-  try { await store.markTagWritten(r.key, tag, { oldTag: r.rfid || null, acc: r.acc, by: req.user.id }); } catch (e) {
-    if (e.code === 'RFID_TAKEN') {
-      const [owner] = await store.rfidOwners([tag], [r.key]);
-      return owner ? rfidTaken(res, [owner]) : res.status(409).json({ error: e.message });
-    }
+  // The tag now carries this book's number: it is linked here, and taken off any other book it was linked to
+  let takenFrom = [];
+  try { takenFrom = await store.markTagWritten(r.key, tag, { oldTag: r.rfid || null, acc: r.acc, by: req.user.id }); } catch (e) {
+    if (e.code === 'RFID_TAKEN') return res.status(409).json({ error: e.message });
     throw e;
   }
-  res.json({ ok: true, tag, accession: r.acc, replaced: r.rfid && r.rfid !== tag ? r.rfid : null });
+  res.json({ ok: true, tag, accession: r.acc, replaced: r.rfid && r.rfid !== tag ? r.rfid : null, takenFrom: takenFrom.map((x) => x.acc).filter(Boolean) });
 }));
 
 app.get('/api/admin/accession', wrap(async (_req, res) => res.json({ settings: accFmt(), ...(await store.accessionStatus(accFmt())) })));
@@ -392,6 +408,14 @@ app.get('/api/records/:key', wrap(async (req, res) => {
  * Saves a new book. `quantity` copies are saved, each with the next accession number
  * (quantity 4 from 073453 saves 073453, 073454, 073455, 073456). A draft takes no accession number.
  */
+/** Refuses work while the operator is on a break. Returns true when refused. */
+async function refuseOnBreak(req, res) {
+  const kind = await breakNow(req.user.id);
+  if (!kind) return false;
+  res.status(409).json({ error: 'You are on a break. End the break to save records.', code: 'ON_BREAK' });
+  return true;
+}
+
 app.post('/api/records', wrap(async (req, res) => {
   const config = getConfig();
   const { fields: input = {}, quantity: qIn = 1, draft = false, draftId: draftIn = null, ignore: ignoreIn, accessionMode = 'next', accession = '', cover, rfids = [] } = req.body || {};
@@ -406,6 +430,7 @@ app.post('/api/records', wrap(async (req, res) => {
   const quantity = qField?.visible ? Math.min(config.maxQuantity, Math.max(1, Math.round(Number(qIn) || 1))) : 1;
   const fields = cleanFields(input);
 
+  if (!draft && (await refuseOnBreak(req, res))) return;
   if (draft) {
     const img = await resolveCover(cover, { isbn13: i13Of(fields.isbn), by: req.user.id });
     const d = await store.saveDraft({ draftId, operatorId: req.user.id, fields, copies: quantity, ignore, coverImageId: img ? img.id : undefined });
@@ -462,6 +487,7 @@ app.post('/api/records', wrap(async (req, res) => {
  * Also used to resubmit a record that was sent back (opts.resubmit).
  */
 async function editRecord(req, res, opts = {}) {
+  if (await refuseOnBreak(req, res)) return;
   const r = await ownRecord(req, res);
   if (!r) return;
   if (r.draft) return res.status(400).json({ error: 'Open the draft in New record to finish it.' });
@@ -538,7 +564,7 @@ try {
   console.error(`Could not start: ${e.code || e.message}. Check server/.env and the database.`);
   process.exit(1);
 }
-// Every minute: auto break for operator screens that went quiet, and close days left open without a logout
+// Every minute: working time from the shift start, and close days left open without a logout
 const sweep = () => sweepAttendance().catch((e) => console.error('Attendance sweep:', e.code || e.message));
 sweep();
 setInterval(sweep, 60 * 1000);

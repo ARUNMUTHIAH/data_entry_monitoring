@@ -6,7 +6,7 @@ import { RecordFields, TopPanels, blankValues, cleanIsbn, isFilled, isbnValid, w
 import { validateQuantity } from '../../../../shared/formRules.js';
 import { accessionRange, accessionSettings, parseAccession } from '../../../../shared/accession.js';
 import { panelSettings } from '../../../../shared/panels.js';
-import { schemeLabel, schemeOf, followNumbers, classNumberOf } from '../../../../shared/classification.js';
+import { schemeOf, followNumbers, classNumberOf } from '../../../../shared/classification.js';
 import { fromDdc } from '../../../../shared/concordance.js';
 import BookImage, { coverPayload, imageUrl } from '../../components/BookImage.jsx';
 import { EMPTY_TAG, RfidTags, hasTag, useTagReader } from '../../components/TagReader.jsx';
@@ -241,6 +241,24 @@ export default function NewRecord() {
     return accTouched && values.accession !== nextAcc ? 'manual' : 'next';
   };
 
+  // A typed accession number is checked against the database as the operator types (not only on save)
+  const [accCheck, setAccCheck] = useState({ value: '', state: 'idle', problem: '' }); // idle | checking | ok | taken
+  const accManual = !!config && accessionMode() === 'manual';
+  useEffect(() => {
+    const value = String(values.accession ?? '').trim();
+    if (!accManual || !value) { setAccCheck({ value: '', state: 'idle', problem: '' }); return undefined; }
+    setAccCheck({ value, state: 'checking', problem: '' });
+    const t = setTimeout(() => {
+      const q = `value=${encodeURIComponent(value)}&quantity=${copies}${editing ? `&except=${encodeURIComponent(editKey)}` : ''}`;
+      api.get(`/records/accession-check?${q}`)
+        .then((r) => setAccCheck((c) => (c.value === value ? { value, state: r.ok ? 'ok' : 'taken', problem: r.ok ? '' : r.problem } : c)))
+        .catch(() => setAccCheck((c) => (c.value === value ? { value, state: 'idle', problem: '' } : c))); // checked again on save
+    }, 400);
+    return () => clearTimeout(t);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [values.accession, accManual, copies, editing, editKey]);
+  const accTaken = accCheck.state === 'taken' && accCheck.value === String(values.accession ?? '').trim() ? accCheck.problem : null;
+
   // Checks run as they type (debounced)
   useEffect(() => {
     if (!config) return undefined;
@@ -274,7 +292,13 @@ export default function NewRecord() {
     if (!isbnValid(isbn) || autoClassFor.current === isbn) return;
     const sch = schemeOf(values, config);
     const sug = result?.forIsbn === isbn ? result.suggestion : null;
-    const num = sch === 'DDC' ? (sug?.source === 'catalogue' ? sug.number : '') : (classInfo?.classes?.[sch] || '');
+    let num = sch === 'DDC' ? (sug?.source === 'catalogue' ? sug.number : classInfo?.classes?.DDC || '') : (classInfo?.classes?.[sch] || '');
+    // No catalogue has a class number for this ISBN: once the lookup is over, use the number made from the title
+    // and subject words, so the call number is still made. The operator is told to check it.
+    let guessed = false;
+    if (!num && sch === 'DDC' && lookup.looked && lastLooked.current === isbn && sug?.source === 'rule' && isFilled(values.title)) {
+      num = sug.number; guessed = true;
+    }
     if (!num) return;
     // A drop-down (e.g. Department) takes only one of its options
     const val = fd.type === 'select' ? (listedOption(fd, num) || optionForClass(fd, num, sch)) : num;
@@ -282,8 +306,11 @@ export default function NewRecord() {
     autoClassFor.current = isbn;
     set('ddc', val);
     autoKeys.current.add('ddc');
+    if (guessed) {
+      setLookup((l) => ({ ...l, note: `No class number was found in the catalogues for this ISBN, so ${num}${sug.label ? ` (${sug.label})` : ''} was taken from the title words. Check it against the book and change it if needed.` }));
+    }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [result, classInfo, values.ddc, values.isbn, values.classScheme, config]);
+  }, [result, classInfo, values.ddc, values.isbn, values.title, values.classScheme, config, lookup.looked]);
 
   // The class number found for this ISBN, in the chosen scheme (catalogue record, online lookup or an earlier copy)
   const foundClass = () => {
@@ -337,11 +364,6 @@ export default function NewRecord() {
       return next;
     });
   };
-  // A class number is in use when it is in the class number box or starts the call number
-  const inUse = (n) => {
-    const call = String(values.callNumber || '').trim();
-    return String(values.ddc || '').trim() === n || call === n || call.startsWith(`${n} `);
-  };
   const apply = (field, value) => {
     // "Use <number>" with a class number drop-down that has no option for it: put the number in the call number
     const fd = config?.fields.find((f) => f.key === 'ddc');
@@ -351,9 +373,11 @@ export default function NewRecord() {
       autoKeys.current.add('callNumber');
       return;
     }
+    const wasLookedUp = autoKeys.current.has(field);
     set(field, value);
-    // A class number suggestion the operator accepted is still the system's value: a new ISBN replaces it
-    if (field === 'ddc') autoKeys.current.add('ddc');
+    // A class number suggestion the operator accepted is still the system's value: a new ISBN replaces it.
+    // A spelling fix on a looked-up value (e.g. the subjects) keeps it looked up, so the next ISBN replaces it too.
+    if (field === 'ddc' || wasLookedUp) autoKeys.current.add(field);
   };
 
   /**
@@ -552,6 +576,12 @@ export default function NewRecord() {
           return;
         }
       }
+      if (!draft && accTaken) {
+        setShowErrors(true);
+        document.getElementById('f-accession')?.focus();
+        toast.error(`${accTaken} Type another number, or use the next free number.`, { title: 'Accession number already used' });
+        return;
+      }
       if (!draft && rfidOn) {
         const focusRow = (i) => document.getElementById(i === 0 ? 'f-rfid' : `f-rfid-${i + 1}`)?.focus();
         if (tags.some((t) => t.state === 'checking')) { toast.info('Still checking the RFID tag. Save again in a moment.', { title: 'One moment' }); return; }
@@ -662,12 +692,11 @@ export default function NewRecord() {
     bookNumber: full.bookNumber,
     callNumber: full.callNumber,
   };
-  const s = result?.suggestion;
   const blockedCount = Object.keys(result?.errors || {}).length + (qErr ? 1 : 0);
   const status = {
     ...(result?.field || {}),
     ...(qErr ? { quantity: { tone: 'red', text: qErr, block: true } } : {}),
-    ...(accError ? { accession: { tone: 'red', text: accError } } : {}),
+    ...(accError || accTaken ? { accession: { tone: 'red', text: accError || accTaken } } : {}),
     ...(showErrors && rfidRequired && tagsRead < copies ? { rfid: { tone: 'red', text: copies > 1 ? `Tap the tag of every copy (${tagsRead} of ${copies} read).` : 'Tap the tag on the reader.' } } : {}),
   };
   // Enter in a tag row: next box (Shift+Enter: previous)
@@ -837,51 +866,6 @@ export default function NewRecord() {
               )}
             </div>
           )}
-
-          <div className="card" style={{ padding: 14 }}>
-            <div className="row" style={{ marginBottom: 10 }}>
-              {s?.source === 'catalogue' ? <span className="tag-rule">Catalogue</span> : <span className="tag-ai">AI</span>}
-              <span className="card-title">Suggested class number</span>
-            </div>
-            {s ? (
-              <>
-                <div style={{ border: '1.5px solid var(--green)', borderRadius: 8, padding: 12 }}>
-                  <div className="between"><span style={{ fontSize: 21, fontWeight: 700 }}>{s.number}</span>{s.source === 'catalogue' ? <Pill tone="green">From catalogue record</Pill> : <Pill tone={s.confidence === 'High' ? 'green' : 'amber'}>{s.confidence} confidence</Pill>}</div>
-                  <div className="bold" style={{ fontSize: 12, marginTop: 8 }}>{s.label}</div>
-                  <div className="tiny" style={{ color: '#555', marginTop: 6, lineHeight: 1.5 }}>{s.reason}</div>
-                  {inUse(s.number)
-                    ? <div className="tiny green bold" style={{ marginTop: 10 }}>In use on this record</div>
-                    : <button className="btn btn-primary btn-sm" style={{ marginTop: 10 }} onClick={() => apply('ddc', s.number)}>Use {s.number}</button>}
-                </div>
-                {s.alt && (
-                  <div className="between" style={{ border: '1px solid var(--line)', borderRadius: 8, padding: '8px 10px', marginTop: 8 }}>
-                    <div><div className="tiny muted">Also possible</div><div className="bold small">{s.alt.number} · {s.alt.label}</div></div>
-                    <button className="btn btn-sm" onClick={() => apply('ddc', s.alt.number)}>Use</button>
-                  </div>
-                )}
-                {result?.ddcNote && <div className="tiny muted" style={{ marginTop: 8, lineHeight: 1.5 }}>{result.ddcNote}</div>}
-              </>
-            ) : schemeOf(values, config) !== 'DDC' ? (() => {
-              // UDC / LCC / CC: the number from the catalogues (or made from the DDC number) for the chosen scheme
-              const sch = schemeOf(values, config);
-              const ddcKnown = classInfo?.classes?.DDC || classMemo.current.DDC;
-              const num = classInfo?.classes?.[sch] || fromDdc(ddcKnown, sch);
-              const src = classInfo?.classes?.[sch] ? classInfo.sources[sch] : num ? `made from DDC ${ddcKnown}` : '';
-              if (!num) return <div className="small muted">No {sch} number found for this book. This record uses {schemeLabel(sch)}: type the class number from your {sch} schedules.</div>;
-              return (
-                <div style={{ border: '1.5px solid var(--green)', borderRadius: 8, padding: 12 }}>
-                  <div className="between"><span className="mono" style={{ fontSize: 21, fontWeight: 700 }}>{num}</span><Pill tone={/made from/.test(src) ? 'amber' : 'green'}>{sch}</Pill></div>
-                  <div className="tiny" style={{ color: '#555', marginTop: 6, lineHeight: 1.5 }}>
-                    {/made from/.test(src) ? `Main class ${src}. Add the facets from your ${sch} schedules.` : `From ${src}.`}
-                  </div>
-                  {inUse(num)
-                    ? <div className="tiny green bold" style={{ marginTop: 10 }}>In use on this record</div>
-                    : <button className="btn btn-primary btn-sm" style={{ marginTop: 10 }} onClick={() => apply('ddc', num)}>Use {num}</button>}
-                </div>
-              );
-            })()
-              : <div className="small muted">Type the title and subject words to get a suggestion.</div>}
-          </div>
 
           <div className="card" style={{ padding: 14 }}>
             <div className="card-title" style={{ marginBottom: 10 }}>Checks on this record</div>

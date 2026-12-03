@@ -195,6 +195,18 @@ async function takenOf(conn, list, exceptIds = []) {
   return rows.map((r) => r.accession);
 }
 
+/** Saved books that already carry any of these accessions: [{ acc, key, title }]. For the check while typing. */
+export async function accessionOwners(list, exceptIds = []) {
+  const accs = [...new Set(list.filter(Boolean))];
+  if (!accs.length) return [];
+  const ex = exceptIds.map(Number).filter((n) => Number.isInteger(n) && n > 0);
+  const [rows] = await pool.query(
+    `SELECT id, accession, title FROM books WHERE accession IN (?) ${ex.length ? 'AND id NOT IN (?)' : ''} ORDER BY accession_no, accession`,
+    ex.length ? [accs, ex] : [accs],
+  );
+  return rows.map((r) => ({ acc: r.accession, key: String(r.id), title: r.title || '' }));
+}
+
 /**
  * First `count` consecutive free numbers from `start`, skipping numbers already used
  * (for example ones typed by hand on another computer).
@@ -335,19 +347,35 @@ export async function getBook(key) {
  * The accession number was written to this tag: the tag becomes the book's tag (replacing a different one) and is marked
  * programmed and verified (it was read back). Throws { code: 'RFID_TAKEN' } when another book has the tag.
  */
+/**
+ * The accession number was written to `tag` and read back: the tag becomes this book's tag.
+ * A tag that was still linked to another book was overwritten with this book's number, so it is taken off that
+ * book (its tag is cleared, and both records' history say where the tag went). Returns [{ key, acc }] taken from.
+ */
 export async function markTagWritten(key, tag, { oldTag = null, acc = null, by = null } = {}) {
   const now = new Date();
+  const id = Number(key);
+  const conn = await pool.getConnection();
   try {
-    await pool.query('UPDATE books SET rfid = ?, rfid_pasted_at = IF(rfid <=> ?, COALESCE(rfid_pasted_at, ?), ?), rfid_programmed_at = ?, rfid_verified_at = ? WHERE id = ?',
-      [tag, tag, now, now, now, now, Number(key)]);
-    // A different tag replaced the old one: keep it in the record's history
-    if (oldTag && oldTag !== tag) {
-      await pool.query('INSERT INTO book_edit_log SET ?', [{ book_id: Number(key), accession: acc, action: 'update', changed_by: by, new_values: JSON.stringify({ rfid: tag, oldRfid: oldTag, accessionWrittenToTag: true }) }]);
+    await conn.beginTransaction();
+    const [others] = await conn.query('SELECT id, accession FROM books WHERE rfid = ? AND id <> ? FOR UPDATE', [tag, id]);
+    for (const o of others) {
+      await conn.query('UPDATE books SET rfid = NULL, rfid_pasted_at = NULL, rfid_programmed_at = NULL, rfid_verified_at = NULL WHERE id = ?', [o.id]);
+      await conn.query('INSERT INTO book_edit_log SET ?', [{ book_id: o.id, accession: o.accession, action: 'update', changed_by: by, new_values: JSON.stringify({ rfid: null, oldRfid: tag, tagRewrittenFor: acc }) }]);
     }
+    await conn.query('UPDATE books SET rfid = ?, rfid_pasted_at = IF(rfid <=> ?, COALESCE(rfid_pasted_at, ?), ?), rfid_programmed_at = ?, rfid_verified_at = ? WHERE id = ?',
+      [tag, tag, now, now, now, now, id]);
+    // A different tag replaced the old one, or the tag came from another book: keep it in the record's history
+    if ((oldTag && oldTag !== tag) || others.length) {
+      await conn.query('INSERT INTO book_edit_log SET ?', [{ book_id: id, accession: acc, action: 'update', changed_by: by, new_values: JSON.stringify({ rfid: tag, oldRfid: oldTag, accessionWrittenToTag: true, ...(others.length ? { tagTakenFrom: others.map((o) => o.accession || `#${o.id}`) } : {}) }) }]);
+    }
+    await conn.commit();
+    return others.map((o) => ({ key: String(o.id), acc: o.accession || '' }));
   } catch (e) {
+    await conn.rollback();
     if (dupRfid(e)) throw rfidRaceError();
     throw e;
-  }
+  } finally { conn.release(); }
 }
 
 /** Copies saved together: [{ key, acc }] in copy order. */

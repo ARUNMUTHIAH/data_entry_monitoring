@@ -9,7 +9,7 @@
 // Pay terms: the person's own (operators.pay_type / pay_rate), else the contractor's (contractors.pay_type / pay_rate).
 //   per_book  rupees for each ACCEPTED book (books in review or sent back are paid once accepted)
 //   per_day   rupees for each day worked: full day from Settings "Full day" working hours, half day from "Half day"
-//   per_hour  rupees for each WORKING hour (break and auto break are not paid)
+//   per_hour  rupees for each WORKING hour (breaks are not paid)
 //   project   a fixed amount for the whole project (shown in full on the pay sheet)
 import { db } from './db.js';
 import { getProject } from './shift.js';

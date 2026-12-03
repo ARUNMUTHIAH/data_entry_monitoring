@@ -24,16 +24,8 @@ export async function checkPassword(pw, stored) {
 
 const DUMMY_HASH = hashPassword(crypto.randomBytes(16).toString('hex'));
 
-const COMMON = new Set(['password', 'password1', 'password123', '12345678', '123456789', '1234567890', 'qwerty123', 'qwertyuiop', 'iloveyou', 'admin123', 'admin1234', 'welcome1', 'welcome123', 'letmein123', 'change-me-now', 'changeme', 'abc12345', '11111111', '00000000']);
-/** Password rules for a new or changed password: returns a message, or '' when it is acceptable. */
-export function passwordProblem(pw, username = '') {
-  const p = String(pw || '');
-  if (p.length < 8 || p.length > 200) return 'The password needs 8 to 200 characters.';
-  if (!/[A-Za-z]/.test(p) || !/\d/.test(p)) return 'The password needs at least one letter and one digit.';
-  if (COMMON.has(p.toLowerCase())) return 'That password is too easy to guess. Choose another.';
-  if (username && p.toLowerCase().includes(String(username).toLowerCase())) return 'The password must not contain the username.';
-  return '';
-}
+// Password rules for a new or changed password (shared with the admin form)
+export { passwordProblem } from '../shared/password.js';
 
 /** The user as the app sees it (no password hash). */
 export async function loadUser(code) {

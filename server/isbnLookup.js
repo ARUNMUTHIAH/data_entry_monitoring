@@ -208,11 +208,22 @@ function bestLcc(list) {
 const plainTitle = (t) => String(t || '').toLowerCase().replace(/\([^)]*\)|\[[^\]]*\]/g, ' ').replace(/[^a-z0-9 ]+/g, ' ').replace(/\s+/g, ' ').trim();
 const surnameOf = (a) => String(a || '').split(',')[0].trim();
 
-/** DDC / LCC of the work this ISBN belongs to (all its editions). */
-async function openLibraryWorkClasses(isbn) {
-  const j = await getJson(`https://openlibrary.org/search.json?q=isbn:${isbn}&fields=key,ddc,lcc&limit=1`);
+/** English subjects of a list (Open Library mixes many languages): no word the dictionary flags, no library tags. */
+const englishSubjects = (list) => [...new Set((list || []).map((s) => String(s || '').trim()).filter(Boolean))]
+  .filter((s) => !/accessible book|protected daisy|in library|lending library|nyt:|_|reading level|large type/i.test(s))
+  .filter((s) => checkText(s.toLowerCase()).length === 0);
+
+/**
+ * The work this ISBN belongs to (all its editions together): DDC / LCC, and the author and subjects for an edition
+ * whose own record has none (many reprints, Indian editions especially, carry only title and publisher).
+ */
+async function openLibraryWork(isbn) {
+  const j = await getJson(`https://openlibrary.org/search.json?q=isbn:${isbn}&fields=key,ddc,lcc,author_name,subject&limit=1`);
   const d = j.docs?.[0];
-  return d ? { ddc: bestDdc(d.ddc), lcc: bestLcc(d.lcc) } : null;
+  if (!d) return null;
+  const authors = uniqueAuthors((d.author_name || []).map(surnameFirst));
+  const subjects = englishSubjects(d.subject);
+  return { ddc: bestDdc(d.ddc), lcc: bestLcc(d.lcc), author: authors[0] || '', otherAuthors: authors.slice(1, 4).join('; '), subjects: subjects.slice(0, 12).join('; '), keywords: subjects.slice(0, 4).join('; ') };
 }
 /** DDC / LCC of another work with the same title and author (e.g. the original of a special Indian edition). */
 async function openLibrarySameTitle(title, author) {
@@ -297,14 +308,29 @@ async function worldcat(isbn) {
   };
 }
 
+// Lookups are remembered: a complete answer (with a class number) for a day, anything less for 10 minutes, so a
+// service that was slow or down once is asked again instead of leaving the class number (and call number) empty
 const cache = new Map();
+const CACHE_FULL = 24 * 3600 * 1000;
+const CACHE_PARTIAL = 10 * 60 * 1000;
+const cacheGet = (k) => {
+  const e = cache.get(k);
+  if (!e) return null;
+  if (Date.now() > e.until) { cache.delete(k); return null; }
+  return e.value;
+};
+const cacheSet = (k, value) => {
+  const full = value.found && (value.book?.ddc || value.book?.lcc);
+  cache.set(k, { value, until: Date.now() + (full ? CACHE_FULL : CACHE_PARTIAL) });
+  if (cache.size > 5000) cache.delete(cache.keys().next().value); // oldest first
+};
 /** A cover from Open Library by ISBN alone, when the details had none. */
 const coverOnly = async (i13) => { const url = await openLibraryCover(i13); return url ? { url, source: 'Open Library' } : null; };
 
 /** DDC number from the catalogue record found for this ISBN (if it was looked up since the server started). */
 export function catalogueDdc(isbn) {
   if (!isbnValid(isbn)) return null;
-  const hit = cache.get(toIsbn13(isbn));
+  const hit = cacheGet(toIsbn13(isbn));
   return hit?.found && hit.book?.ddc ? { ddc: hit.book.ddc, source: hit.source } : null;
 }
 
@@ -324,12 +350,13 @@ export async function lookupIsbn(raw, existing = []) {
     return { found: true, source: `this catalogue (accession ${prev.acc})`, book, cover, note: `This ISBN is already entered as accession ${prev.acc}. If this is another copy, save it.` };
   }
 
-  if (cache.has(i13)) return cache.get(i13);
+  const cached = cacheGet(i13);
+  if (cached) return cached;
   // All services are asked at the same time. The first one with a title gives the details; the others fill
   // what it left empty (e.g. Google Books gives pages and price, Open Library gives place).
   const ol = async () => (await openLibrary(i13)) || (isbn.length === 10 ? openLibrary(isbn) : null);
   const loc = async () => (await libraryOfCongress(i13)) || (isbn.length === 10 ? libraryOfCongress(isbn) : null);
-  const results = await Promise.allSettled([ol(), googleBooks(i13), loc(), worldcat(i13), openLibraryWorkClasses(i13)]);
+  const results = await Promise.allSettled([ol(), googleBooks(i13), loc(), worldcat(i13), openLibraryWork(i13)]);
   const names = ['Open Library', 'Google Books', 'Library of Congress', 'OCLC WorldCat'];
   const data = results.map((r) => (r.status === 'fulfilled' ? r.value : null));
   const offline = results.slice(0, 3).filter((r) => r.status === 'rejected').length;
@@ -342,6 +369,13 @@ export async function lookupIsbn(raw, existing = []) {
         if (!v || book[k] || k === 'ddc' || k === 'lcc') continue;
         book[k] = v;
         if (k !== 'coverUrl') used.add(h.source);
+      }
+    }
+    // Author and subjects missing from this edition's own records: from the work (all editions of the same book)
+    const work = data[4];
+    if (work) {
+      for (const k of ['author', 'otherAuthors', 'subjects', 'keywords']) {
+        if (work[k] && !book[k] && !(k === 'otherAuthors' && book.author && book.author !== work.author)) { book[k] = work[k]; used.add('Open Library'); }
       }
     }
     // Class numbers: WorldCat first, then the Library of Congress, then Open Library.
@@ -375,10 +409,10 @@ export async function lookupIsbn(raw, existing = []) {
     const coverFrom = hits.find((h) => h.data.coverUrl)?.source;
     const cover = coverUrl ? { url: coverUrl, source: coverFrom } : await coverOnly(i13);
     const out = { found: true, source, book: Object.fromEntries(Object.entries(details).filter(([, v]) => v)), cover };
-    cache.set(i13, out);
+    cacheSet(i13, out);
     return out;
   }
   const out = { found: false, note: offline >= 3 ? 'Could not reach the book lookup services. Enter the details by hand.' : 'No details found for this ISBN. Enter them by hand.', cover: offline >= 3 ? null : await coverOnly(i13) };
-  if (offline < 3) cache.set(i13, out);
+  if (offline < 3) cacheSet(i13, out);
   return out;
 }

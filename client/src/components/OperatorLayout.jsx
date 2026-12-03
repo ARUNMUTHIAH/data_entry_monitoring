@@ -39,12 +39,9 @@ function OperatorShell() {
   const me = currentUser();
   const onSentBack = useLocation().pathname.endsWith('/sent-back');
 
-  // Auto break: tell the server how long ago the keyboard or mouse was last used.
-  // After the idle limit (Settings) the time counts as auto break; the next key press turns it back into working time.
-  const [autoBreak, setAutoBreak] = useState(false);
-  const autoRef = useRef(false);
-  const idleMinRef = useRef(10);
-  useEffect(() => { if (data) { autoRef.current = !!data.autoBreak; setAutoBreak(!!data.autoBreak); idleMinRef.current = data.idleMinutes || 10; } }, [data]);
+  // Heartbeat: tells the server how long ago the keyboard or mouse was last used (the last sign of work, used
+  // to close a day that was never logged out). It does not make a break: breaks are only "Take a break".
+  const lastState = useRef(null); // last state from the heartbeat: entering | break | out
   useEffect(() => {
     const id = userId();
     let last = Date.now();
@@ -60,15 +57,16 @@ function OperatorShell() {
           ...(hasReaderRef.current ? { reader: { agent: rs.agent === 'running', online: rs.agent === 'running' && rs.online, name: rs.reader } } : {}),
         });
         if (r.state === 'out') { goToLoginRef.current?.('Your shift was ended. Log in again to carry on.'); return; }
-        const idle = r.state === 'idle';
-        if (idle !== autoRef.current) { autoRef.current = idle; setAutoBreak(idle); reload(); }
+        // Break started or ended on another screen: refresh the header now
+        if (lastState.current && r.state !== lastState.current) reload();
+        lastState.current = r.state;
       } catch { /* network down: the server counts the quiet time itself */ } finally { sending = false; }
     };
     const mark = () => {
       const quietFor = Date.now() - last;
       last = Date.now();
-      // Back from a quiet spell: report at once so the auto break ends now, not at the next heartbeat
-      if (autoRef.current || (quietFor > 60 * 1000 && Date.now() - lastSent > 5000)) send();
+      // Back from a quiet spell: report at once
+      if (quietFor > 60 * 1000 && Date.now() - lastSent > 5000) send();
     };
     const EVENTS = ['keydown', 'mousedown', 'mousemove', 'wheel', 'touchstart', 'scroll'];
     EVENTS.forEach((e) => window.addEventListener(e, mark, { passive: true, capture: true }));
@@ -103,6 +101,16 @@ function OperatorShell() {
     } finally { setBusy(false); }
   };
   const breakMin = minsSince(breakSince);
+  // Set by the shift time (not a break the operator can start or end)
+  const startsAt = !onBreak ? data?.shiftStartsAt : null;
+  // On a break the screen is locked: nothing behind the lock screen can be clicked or typed into
+  const locked = onBreak;
+  const pageRef = useRef(null);
+  useEffect(() => {
+    const el = pageRef.current;
+    if (!el) return;
+    if (locked) { el.setAttribute('inert', ''); document.activeElement?.blur?.(); } else el.removeAttribute('inert');
+  }, [locked]);
   // RFID reader on this PC: shown in the header, and sent to the admin's Live floor with the next heartbeat
   const reader = useReaderStatus();
   const rl = readerLabel(reader);
@@ -119,6 +127,7 @@ function OperatorShell() {
     <ToastProvider>
       <IdleLogout />
       <div className="op-shell">
+        <div ref={pageRef} className="op-page" aria-hidden={locked || undefined}>
         <header className="op-header">
           <NavLink to="/" className="row" style={{ gap: 10 }}>
             <Logo size={26} />
@@ -131,8 +140,9 @@ function OperatorShell() {
           </nav>
           <div className="tools">
             {hasReader && <span className={`pill pill-${rl.tone} reader-pill`} title={rl.title}><i className={`dot ${rl.tone}`} /> {rl.label}</span>}
-            <div className="shift-info">{data?.loginTime ? `On shift since ${data.loginTime}` : 'Starting your shift…'}<br /><b>{onBreak ? `On break · ${breakMin} min` : autoBreak ? 'Auto break' : data ? `${data.timeEntering} working` : ''}</b></div>
-            <button className={`btn ${onBreak ? 'btn-primary' : ''}`} onClick={() => setBreak(!onBreak)} disabled={busy || !data} title={onBreak ? 'End break and carry on working' : 'Take a break (working time pauses)'}>
+            <div className="shift-info">{data?.loginTime ? `On shift since ${data.loginTime}` : 'Starting your shift…'}<br /><b>{onBreak ? `On break · ${breakMin} min` : startsAt ? `Shift starts ${startsAt}` : data ? `${data.timeEntering} working` : ''}</b></div>
+            <button className={`btn ${onBreak ? 'btn-primary' : ''}`} onClick={() => setBreak(!onBreak)} disabled={busy || !data || (!onBreak && !!startsAt)}
+              title={onBreak ? 'End break and carry on working' : startsAt ? `Working time starts at ${startsAt}` : 'Take a break (working time pauses)'}>
               <IconCoffee /> <span className="btn-label">{busy ? 'Please wait…' : onBreak ? 'End break' : 'Take a break'}</span>
             </button>
             <button className="btn" onClick={() => { reload(); setEnding(true); }} disabled={!data} title="End shift and log out"><IconPower /> <span className="btn-label">End shift</span></button>
@@ -140,18 +150,6 @@ function OperatorShell() {
             <b className="op-name" style={{ fontSize: 12.5 }}>{me?.name}</b>
           </div>
         </header>
-        {onBreak && (
-          <div className="break-bar" role="status">
-            <span><b>You are on a break</b> since {breakSince ? clockOf(breakSince) : '…'} ({breakMin} min). Your working time is paused.</span>
-            <button className="btn btn-sm btn-primary" onClick={() => setBreak(false)} disabled={busy}>{busy ? 'Please wait…' : 'End break'}</button>
-          </div>
-        )}
-        {autoBreak && !onBreak && (
-          <div className="auto-break-bar" role="status">
-            <b>Auto break.</b> No keyboard or mouse for {idleMinRef.current} minutes, so this time is counted as a break, not as working time.
-            Press any key or move the mouse to carry on.
-          </div>
-        )}
         {/* No tab for sent-back records: this notice shows only when a reviewer sent something back */}
         {data?.sentBack > 0 && !onSentBack && (
           <div className="sent-back-bar" role="status">
@@ -160,6 +158,19 @@ function OperatorShell() {
           </div>
         )}
         <Outlet context={{ day: data, reloadDay: reload }} />
+        </div>
+        {locked && !ending && (
+          <div className="break-lock" role="dialog" aria-modal="true" aria-labelledby="break-lock-title">
+            <div className="break-lock-card">
+              <IconCoffee />
+              <h2 id="break-lock-title">You are on a break</h2>
+              <p>Since {breakSince ? clockOf(breakSince) : '…'} · <b>{breakMin} min</b></p>
+              <p className="muted">Your working time is paused and the screen is locked. Press <b>End break</b> to carry on working.</p>
+              <button className="btn btn-primary" onClick={() => setBreak(false)} disabled={busy} autoFocus>{busy ? 'Please wait…' : 'End break'}</button>
+              <button className="btn btn-sm" onClick={() => { reload(); setEnding(true); }} disabled={!data}><IconPower /> End shift</button>
+            </div>
+          </div>
+        )}
         {ending && (
           <EndShiftModal
             data={data?.shiftEnd}

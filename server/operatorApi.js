@@ -1,6 +1,6 @@
 // Operator side: login screen facts, My day, breaks, end of shift, sent back to me. All from MySQL.
 import { db, rowToRecord } from './db.js';
-import { getProject, projectCounts, todayAttendance, toggleBreak, endShift, segmentsOf, totals, recordActivity, ensureShiftToday, overtimeOf, isWorkDay } from './shift.js';
+import { getProject, projectCounts, todayAttendance, toggleBreak, endShift, segmentsOf, totals, recordActivity, ensureShiftToday, overtimeOf, isWorkDay, breakList } from './shift.js';
 import { localDate, timeLabel, dayLabel, hourDec, decLabel, dur, sqlLocalDate, sqlLocalHour, timeToDec, addDays, weekdayOf } from './time.js';
 import { FLAG_LABEL } from './workflow.js';
 import { noteReader } from './readers.js';
@@ -60,7 +60,7 @@ export async function myDay(code) {
   const toH = Math.max(startH, lastH, ...recHours);
   const perHour = [];
   for (let h = fromH; h <= toH; h++) perHour.push({ h: String(((h + 11) % 12) + 1) + (h === Math.floor(nowH) ? ' now' : ''), hour: h, v: byHour[h] || 0, now: h === Math.floor(nowH) });
-  const kindCode = { entering: 'e', break: 'b', lunch: 'b', idle: 'i', away: 'n' };
+  const kindCode = { entering: 'e', break: 'b', lunch: 'b', idle: 'b', away: 'n' }; // lunch / idle: days from before they were removed
   const rft = saved ? pct1(saved - flagged, saved) : 0;
   return {
     date: dayLabel(new Date()),
@@ -69,14 +69,14 @@ export async function myDay(code) {
     lateMinutes: att?.late_minutes || 0,
     timeEntering: dur(t.entering),
     breakMin: Math.round(t.break / 60),
-    autoBreakMin: Math.round(t.idle / 60),
-    idleMinutes: project.targets.idle,
     saved, target, rft, goal: project.targets.rft, flagged, books: Number(c.books || 0),
     sentBack: Number(sb.n || 0),
     onBreak: open?.kind === 'break',
     breakSince: open?.kind === 'break' ? open.started_at : null,
+    breaksToday: breakList(segs),
+    // Set by the shift time, not by the operator: logged in before the shift start
+    shiftStartsAt: open?.kind === 'away' && sh ? decLabel(sh.startDec) : null,
     shiftEnded: !!att?.logout_at,
-    autoBreak: open?.kind === 'idle',
     shiftStart: sh?.startDec ?? 9, shiftEndAt: sh?.endDec ?? 17.5, // hours, for the timeline (shiftEnd below is the End shift summary)
     timeline: segs.map((s) => [hourDec(s.started_at), s.ended_at ? hourDec(s.ended_at) : nowH, kindCode[s.kind] || 'e']),
     nowAt: nowH,
@@ -88,7 +88,7 @@ export async function myDay(code) {
       late: att?.late_minutes ? `${hm(att.late_minutes)} late` : 'on time',
       logout: timeLabel(new Date()),
       shiftEnds: sh ? `shift ends ${decLabel(sh.endDec)}` : '',
-      entering: dur(t.entering), breaks: `breaks ${hm(t.break / 60)}${t.idle >= 60 ? ` · auto break ${hm(t.idle / 60)}` : ''}`,
+      entering: dur(t.entering), breaks: `breaks ${hm(t.break / 60)}`,
       saved, target, rft, goal: project.targets.rft,
       earned: `₹${Math.round(Number(acc.n || 0) * project.rate).toLocaleString('en-IN')}`, acceptedSoFar: Number(acc.n || 0),
       stillBack: Number(sb.n || 0),
@@ -104,7 +104,6 @@ export async function loginInfo() {
   return {
     projectName: project.name,
     shift: sh ? `${decLabel(sh.startDec)} to ${decLabel(sh.endDec)}` : '',
-    lunch: sh?.lunchStart && sh?.lunchEnd ? `Lunch ${decLabel(timeToDec(sh.lunchStart))} to ${decLabel(timeToDec(sh.lunchEnd))}` : '',
     shiftStart: sh?.startDec ?? null, lateAfter: sh ? timeToDec(sh.lateAfter) : null,
     target: project.targets.daily, rftGoal: project.targets.rft,
     day: project.day, totalDays: project.totalDays, entered: counts.entered, totalBooks: project.totalBooks, waitingReview: counts.in_review,
@@ -157,18 +156,18 @@ export async function workTime(code, { from, to } = {}) {
     if (r.kind) byDay.get(r.id).segs.push(r);
   }
   const days = [...byDay.values()];
-  const t = { entering: 0, break: 0, idle: 0 };
+  const t = { entering: 0, break: 0 };
   let worked = 0;
   for (const d of days) {
     const x = totals(d.segs);
-    t.entering += x.entering; t.break += x.break; t.idle += x.idle;
+    t.entering += x.entering; t.break += x.break;
     if (x.entering > 0 || d.login_at) worked += 1;
   }
   const late = days.filter((d) => d.late_minutes > 0);
   const one = days.length === 1 ? days[0] : null;
   return {
-    entering: dur(t.entering), breakMin: Math.round(t.break / 60), autoBreakMin: Math.round(t.idle / 60),
-    breakText: dur(t.break), autoBreakText: dur(t.idle),
+    entering: dur(t.entering), breakMin: Math.round(t.break / 60),
+    breakText: dur(t.break),
     days: worked, lateDays: late.length, lateMinutes: late.reduce((a, d) => a + d.late_minutes, 0),
     // One day: when they logged in (and out)
     loginTime: one?.login_at ? timeLabel(one.login_at) : '', logoutTime: one?.logout_at ? timeLabel(one.logout_at) : '',
@@ -227,11 +226,19 @@ export async function myAttendance(code, { from, to } = {}) {
       login: a?.login_at ? timeLabel(a.login_at) : '', logout: a?.logout_at ? timeLabel(a.logout_at) : '',
       onShift: !!(a?.login_at && !a.logout_at && d === today),
       lateMinutes: a?.late_minutes || 0, leftEarly: !!a?.left_early,
-      entering: a?.login_at ? dur(t.entering) : '', overtime: ot >= 60 ? dur(ot) : '', breakMin: Math.round(t.break / 60), autoBreakMin: Math.round(t.idle / 60),
+      entering: a?.login_at ? dur(t.entering) : '', overtime: ot >= 60 ? dur(ot) : '', breakMin: Math.round(t.break / 60),
+      // Time logged in (from the shift start) = working + break, so they add up on screen
+      inOffice: a?.login_at ? dur(t.entering + t.break) : '',
       saved: saved[d] || 0,
+      // Each break that day with its times
+      breaks: a?.login_at ? breakList(a.segs) : [],
     });
   }
-  return { from: start, to: end, days, summary: { ...sum, entering: dur(sum.entering), overtime: sum.overtime >= 60 ? dur(sum.overtime) : '' } };
+  return {
+    from: start, to: end, days, summary: { ...sum, entering: dur(sum.entering), overtime: sum.overtime >= 60 ? dur(sum.overtime) : '' },
+    // For "late by …": late is counted from the shift start
+    shiftStart: project.shift ? decLabel(project.shift.startDec) : '',
+  };
 }
 
 export function registerOperatorRoutes(app, { wrap }) {
@@ -254,11 +261,15 @@ export function registerOperatorRoutes(app, { wrap }) {
   }));
   app.get('/api/operator/:id/sentback', wrap(async (req, res) => res.json(await sentBackList(req.params.id))));
   // body.onBreak: true = start a break, false = end it (missing = switch)
-  app.post('/api/operator/:id/break', wrap(async (req, res) => res.json(await toggleBreak(req.params.id, req.body?.onBreak))));
-  // Heartbeat from the operator screen: seconds since the last key press or mouse move (auto break)
+  // A login still open after midnight starts the new day first (as My day does), so the break does not fail
+  app.post('/api/operator/:id/break', wrap(async (req, res) => {
+    await ensureShiftToday(req.user, await getProject());
+    res.json(await toggleBreak(req.params.id, req.body?.onBreak));
+  }));
+  // Heartbeat from the operator screen: seconds since the last key press or mouse move (last sign of work)
   app.post('/api/operator/:id/activity', wrap(async (req, res) => {
     noteReader(req.params.id, req.body?.reader); // RFID reader on the operator's PC, for the Live floor
-    res.json(await recordActivity(req.params.id, req.body?.idleSeconds, await getProject()));
+    res.json(await recordActivity(req.params.id, req.body?.idleSeconds));
   }));
   app.post('/api/operator/:id/end-shift', wrap(async (req, res) => {
     await endShift(req.params.id, await getProject(), req.body?.note);

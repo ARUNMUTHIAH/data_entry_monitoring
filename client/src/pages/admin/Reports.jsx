@@ -1,5 +1,4 @@
 import { useState } from 'react';
-import { Link } from 'react-router-dom';
 import { useApi } from '../../api.js';
 import { Topbar } from '../../components/AdminLayout.jsx';
 import { DownloadLink, Loading } from '../../components/ui.jsx';
@@ -75,10 +74,7 @@ export default function Reports() {
               </div>
               <div className="row" style={{ gap: 6 }}>
                 <DownloadLink className="btn btn-sm" url={`/api/admin/reports/${kind}/xlsx?from=${from}&to=${to}`} title="Excel workbook (.xlsx) with real numbers, totals and filters"><IconDownload size={13} /> Excel</DownloadLink>
-                <DownloadLink className="btn btn-sm" url={`/api/admin/reports/${kind}/pdf?from=${from}&to=${to}`} title="PDF to print or share"><IconDownload size={13} /> PDF</DownloadLink>
-                <button className="btn btn-sm" onClick={() => window.print()}>Print</button>
-                <Link className="btn btn-sm" to="/admin/settings?tab=email" title="Email reports every day, week or month (Settings > Email reports)">Email…</Link>
-              </div>
+                <DownloadLink className="btn btn-sm" url={`/api/admin/reports/${kind}/pdf?from=${from}&to=${to}`} title="PDF to print or share"><IconDownload size={13} /> PDF</DownloadLink>              </div>
             </div>
 
             {!data ? <Loading error={error} /> : (

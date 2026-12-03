@@ -35,7 +35,7 @@ export async function migrate(c) {
  * Changes that need the tables of schema.sql (contractors) to exist first. Safe to run every start.
  * - operators: work basis (through a contractor / own contract / staff) and own pay terms
  * - attendance_days: last keyboard / mouse activity, for the automatic break
- * - settings: auto break wording, full / half day hours for day rates
+ * - settings: full / half day hours for day rates; no lunch time and no auto break
  */
 export async function migrateAfter(c) {
   const has = async (table, column) => {
@@ -122,7 +122,15 @@ export async function migrateAfter(c) {
   }
   const [[p]] = await c.query('SELECT COUNT(*) n FROM projects WHERE id = 1');
   if (p.n) {
-    await c.query("UPDATE settings SET label = 'Auto break after no activity for', sub = 'minutes without keyboard or mouse' WHERE project_id = 1 AND setting_key = 'idle' AND label = 'Idle after no save for'");
+    // No lunch time and no auto break: breaks are only the ones the operator takes ("Take a break", then resume)
+    await c.query("DELETE FROM settings WHERE project_id = 1 AND setting_key = 'idle'");
+    await c.query('UPDATE shifts SET lunch_start = NULL, lunch_end = NULL WHERE project_id = 1 AND (lunch_start IS NOT NULL OR lunch_end IS NOT NULL)');
+    const [[br]] = await c.query("SELECT value FROM settings WHERE project_id = 1 AND setting_key = 'break'");
+    if (br && String(br.value).includes('+')) {
+      const total = String(br.value).split('+').reduce((a, x) => a + (parseInt(x, 10) || 0), 0) || 45;
+      await c.query("UPDATE settings SET value = ?, sub = 'minutes, longest break before an alert' WHERE project_id = 1 AND setting_key = 'break'", [String(total)]);
+    }
+    await c.query("UPDATE settings SET sub = 'books an hour' WHERE project_id = 1 AND setting_key = 'hourly' AND sub = 'half in the lunch hour'");
     await c.query(`INSERT IGNORE INTO settings (project_id, setting_key, label, sub, value, value_type, sort_order) VALUES
       (1, 'full_day_hours', 'Full day (day rate) from', 'working hours', '6', 'number', 6),
       (1, 'half_day_hours', 'Half day (day rate) from', 'working hours', '3', 'number', 7)`);

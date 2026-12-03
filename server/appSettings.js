@@ -5,8 +5,9 @@ import { db } from './db.js';
 const DEFAULTS = {
   // Auto logout: a login with no keyboard or mouse for this many hours is ended. 0 = never.
   security: { idleLogoutHours: 1 },
-  // Automatic backups: how often, at what library time, and how many automatic backups to keep
-  backup: { auto: true, frequency: 'daily', time: '21:00', weekday: 'Sun', keep: 14 },
+  // Automatic backups: how often, at what library time, how many automatic backups to keep, and the folder
+  // on the server they are saved in ('' = the default folder)
+  backup: { auto: true, frequency: 'daily', time: '21:00', weekday: 'Sun', keep: 14, folder: '' },
 };
 const cache = new Map();
 

@@ -2,7 +2,7 @@
 import { db, rowToRecord, COLUMNS, isCustomKey, customColumnOf, setTagWriting } from './db.js';
 import { getConfig } from './formConfig.js';
 import { derivedNumbers } from '../shared/classification.js';
-import { getProject, projectCounts, segmentsOf, totals, projectDays, overtimeOf, isWorkDay } from './shift.js';
+import { getProject, projectCounts, segmentsOf, totals, projectDays, overtimeOf, isWorkDay, breakList } from './shift.js';
 import { localDate, timeLabel, hourDec, decLabel, dur, dayMonth, shortDay, addDays, daysBetween, timeToDec, sqlLocalDate, sqlLocalHour, TZ_OFFSET, nowLabel, weekdayOf } from './time.js';
 import { FLAG_LABEL, FLAG_TABS } from './workflow.js';
 import { loadRefData } from './refdata.js';
@@ -106,8 +106,7 @@ async function floorState(p, date = p.today) {
   const lastTitles = await q(`SELECT b.operator_id, b.title FROM books b JOIN (SELECT operator_id, MAX(id) id FROM books WHERE ${sqlLocalDate('created_at')} = ? GROUP BY operator_id) m ON m.id = b.id`, [date]);
   const byOp = Object.fromEntries(books.map((b) => [b.operator_id, b]));
   const titleOf = Object.fromEntries(lastTitles.map((t) => [t.operator_id, t.title]));
-  const idleMin = p.targets.idle || 10;
-  const lunch = p.shift?.lunchStart ? [timeToDec(p.shift.lunchStart), timeToDec(p.shift.lunchEnd)] : null;
+  const idleMin = 10; // "no record saved" alert after three times this, while working
   return ops.map((o) => {
     const a = atts.find((x) => x.operator_code === o.id);
     const s = a ? segs[a.id] || [] : [];
@@ -118,28 +117,32 @@ async function floorState(p, date = p.today) {
     const lastAt = b?.last ? new Date(b.last) : null;
     const sinceSave = lastAt ? Math.round((Date.now() - lastAt) / 60000) : null;
     let now; let alert = null;
+    let alertKind = null; let alertText = null; // for the bell: what kind, and the message without the name
     if (!a) now = { label: 'Not logged in', tone: 'gray', dot: 'gray', state: 'Not logged in today', out: true };
     else if (a.logout_at) now = { label: `Out ${timeLabel(a.logout_at)}`, tone: 'gray', dot: 'gray', state: `Logged out at ${timeLabel(a.logout_at)}`, out: true };
+    // Same states as the Attendance page and the operator's own screen
+    else if (open?.kind === 'away') now = { label: 'Shift not started', tone: 'gray', dot: 'gray', state: `Logged in at ${timeLabel(a.login_at)}, before the shift start` };
     else if (open?.kind === 'break') {
+      // A break taken by the operator (lunch too) is held to the break allowance
       const m = Math.round((Date.now() - new Date(open.started_at)) / 60000);
-      const inLunch = lunch && hourDec(open.started_at) >= lunch[0] - 0.25 && hourDec(open.started_at) <= lunch[1];
-      const allowed = inLunch ? p.targets.lunchMin : p.targets.breakMin;
+      const allowed = p.targets.breakMin;
       now = { label: `Break ${m}m`, tone: 'amber', dot: 'amber', state: `Break started ${timeLabel(open.started_at)}` };
-      if (allowed && m > allowed) alert = `${o.name} has been on break for ${m} minutes, over the ${allowed} minute allowance.`;
-    } else if (open?.kind === 'idle') {
-      // Auto break: no keyboard or mouse on the operator screen for the idle limit
-      const m = Math.round((Date.now() - new Date(open.started_at)) / 60000);
-      now = { label: `Auto break ${m}m`, tone: 'gray', dot: 'gray', state: `No keyboard or mouse since ${timeLabel(open.started_at)}` };
-      alert = `${o.name}: no keyboard or mouse activity for ${m} minutes (counted as auto break).`;
+      if (allowed && m > allowed) {
+        alert = `${o.name} has been on break for ${m} minutes, over the ${allowed} minute allowance.`;
+        alertKind = 'long_break'; alertText = `On break since ${timeLabel(open.started_at)} (${m} min). Allowance is ${allowed} min.`;
+      }
     } else {
       const startedAt = open ? new Date(open.started_at) : null;
       const quietSince = lastAt && startedAt ? (lastAt > startedAt ? lastAt : startedAt) : (lastAt || startedAt);
       const quiet = quietSince ? Math.round((Date.now() - quietSince) / 60000) : 0;
       now = { label: 'Entering', tone: 'green', dot: 'green', state: quiet >= idleMin ? `Working, no record saved since ${timeLabel(quietSince)}` : 'Entering' };
-      if (quiet >= idleMin * 3) alert = `${o.name} is at the keyboard but has not saved a record for ${quiet} minutes.`;
+      if (quiet >= idleMin * 3) {
+        alert = `${o.name} is at the keyboard but has not saved a record for ${quiet} minutes.`;
+        alertKind = 'no_save'; alertText = `Working, but no record saved since ${timeLabel(quietSince)} (${quiet} min).`;
+      }
     }
     return {
-      ...o, att: a, segs: s, totals: t, records, flagged, now, alert, sinceSave, lastAt, lastTitle: titleOf[o.id] || '',
+      ...o, att: a, segs: s, totals: t, records, flagged, now, alert, alertKind, alertText, sinceSave, lastAt, lastTitle: titleOf[o.id] || '',
       rft: records ? pct1(records - flagged, records) : null,
       perHour: t.entering > 600 ? Math.round((records / (t.entering / 3600)) * 10) / 10 : null,
     };
@@ -174,7 +177,6 @@ async function liveFloor() {
       readersOnline: st.filter((o) => readerOf(o.id).state === 'online').length,
       readersOffline: st.filter((o) => o.att && !o.att.logout_at && ['offline', 'no-agent'].includes(readerOf(o.id).state)).length,
     },
-    idleMinutes: p.targets.idle,
     cards: st.map((o) => ({
       name: o.name, id: o.id, initials: o.initials, red: o.rft !== null && o.rft < 90,
       badge: { label: o.now.label, tone: o.now.tone }, dot: o.now.dot, state: o.now.state,
@@ -193,10 +195,9 @@ async function hourlyDay(p, date, live) {
   const first = sh ? Math.floor(sh.startDec) : 9;
   const last = sh ? Math.ceil(sh.endDec) - 1 : 17;
   const hours = []; for (let h = first; h <= last; h++) hours.push(h);
-  const lunchH = sh?.lunchStart ? Math.floor(timeToDec(sh.lunchStart)) : null;
   const target = p.targets.hourly;
   const half = Math.round(target / 2);
-  const expected = hours.map((h) => (h === lunchH || (sh && h === last && sh.endDec % 1) ? half : target));
+  const expected = hours.map((h) => (sh && h === last && sh.endDec % 1 ? half : target));
   const rows = await q(`SELECT b.operator_id id, u.full_name name, ${sqlLocalHour('b.created_at')} h, COUNT(*) n FROM books b JOIN users u ON u.code = b.operator_id
                         WHERE ${sqlLocalDate('b.created_at')} = ? GROUP BY b.operator_id, u.full_name, h`, [date]);
   const present = await q('SELECT a.operator_code id, u.full_name name FROM attendance_days a JOIN users u ON u.code = a.operator_code WHERE a.work_date = ?', [date]);
@@ -222,7 +223,7 @@ async function hourly(date) {
   const d = date && /^\d{4}-\d{2}-\d{2}$/.test(date) ? date : p.today;
   const prev = addDays(d, -1);
   return {
-    legendNote: `Number in each box = books entered in that hour. Target: ${p.targets.hourly} an hour, ${Math.round(p.targets.hourly / 2)} in the lunch hour and in a last half hour. Daily target ${p.targets.daily}.`,
+    legendNote: `Number in each box = books entered in that hour. Target: ${p.targets.hourly} an hour, ${Math.round(p.targets.hourly / 2)} in a last half hour. Daily target ${p.targets.daily}.`,
     dailyTarget: p.targets.daily,
     days: [await hourlyDay(p, d, d === p.today), await hourlyDay(p, prev, false)],
   };
@@ -233,8 +234,9 @@ async function hourly(date) {
 const KIND = {
   entering: { code: 'e', label: 'Working' },
   break: { code: 'b', label: 'Break' },
-  lunch: { code: 'b', label: 'Lunch' },
-  idle: { code: 'i', label: 'Auto break (no activity)' },
+  // From before lunch time and auto break were removed: shown as break
+  lunch: { code: 'b', label: 'Break' },
+  idle: { code: 'b', label: 'Break' },
   away: { code: 'n', label: 'Before the shift start (not counted)' },
 };
 const durOr = (sec) => (sec >= 60 ? dur(sec) : '—');
@@ -261,22 +263,22 @@ async function attendance(date) {
     else if (a.logout_at) status = { key: 'out', label: 'Logged out', tone: 'gray' };
     else if (!live) status = { key: 'out', label: 'No logout', tone: 'amber' };
     else if (open?.kind === 'away') status = { key: 'early', label: 'Shift not started', tone: 'gray' };
-    else if (open?.kind === 'lunch') status = { key: 'break', label: 'Lunch', tone: 'amber' };
     else if (open?.kind === 'break') status = { key: 'break', label: 'On break', tone: 'amber' };
-    else if (open?.kind === 'idle') status = { key: 'idle', label: 'Auto break', tone: 'gray' };
     else status = { key: 'work', label: 'Working', tone: 'green' };
     // Time in office from the shift start (time logged in before the start is not counted)
-    const inOffice = a ? t.entering + t.break + t.idle : 0;
+    const inOffice = a ? t.entering + t.break : 0;
     const ot = a ? overtimeOf(s, p, d) : 0; // after the shift end, or all of a day off
     return {
       id: o.id, name: o.name, basis: basisOf(o).label, status,
       login: a ? timeLabel(a.login_at) : '—', loginLate: !!a?.late_minutes, lateMin: a?.late_minutes || 0,
       logout: !a ? '—' : a.logout_at ? timeLabel(a.logout_at) : live ? 'still in' : '—', logoutEarly: !!a?.left_early,
       autoClosed: /^No logout/.test(a?.end_note || ''), note: a?.end_note || '',
-      workSec: Math.round(t.entering), breakSec: Math.round(t.break), idleSec: Math.round(t.idle),
+      workSec: Math.round(t.entering), breakSec: Math.round(t.break),
       overtimeSec: Math.round(ot), overtime: durOr(ot),
-      work: durOr(t.entering), breaks: durOr(t.break), autoBreak: durOr(t.idle), inOffice: durOr(inOffice),
+      work: durOr(t.entering), breaks: durOr(t.break), inOffice: durOr(inOffice),
       segs: s.map((x) => [hourDec(x.started_at), x.ended_at ? hourDec(x.ended_at) : nowDec, KIND[x.kind]?.code || 'e']),
+      // Each break with its times
+      breakTimes: breakList(s), breakCount: breakList(s).filter((b) => b.kind === 'break').length,
       blocks: s.filter((x) => segSec(x) >= 30).map((x) => ({
         kind: KIND[x.kind]?.code || 'e', label: KIND[x.kind]?.label || x.kind,
         from: timeLabel(x.started_at), to: x.ended_at ? timeLabel(x.ended_at) : 'now', len: dur(segSec(x)),
@@ -293,7 +295,12 @@ async function attendance(date) {
   // Day by day: working hours per person (this day from its segments, so it is up to the minute)
   const days = projectDays(p, d).slice(-31);
   const all = days.length ? await q(
-    "SELECT operator_code id, work_date d, late_minutes, entering_seconds FROM attendance_days WHERE status = 'present' AND login_at IS NOT NULL AND work_date BETWEEN ? AND ?",
+    // Working time from the segments, as on the day view, in the reports and in pay (not the stored total)
+    `SELECT a.operator_code id, a.work_date d, a.late_minutes,
+            COALESCE(SUM(CASE WHEN s.kind = 'entering' THEN TIMESTAMPDIFF(SECOND, s.started_at, COALESCE(s.ended_at, UTC_TIMESTAMP())) END), 0) entering_seconds
+     FROM attendance_days a LEFT JOIN activity_segments s ON s.attendance_id = a.id
+     WHERE a.status = 'present' AND a.login_at IS NOT NULL AND a.work_date BETWEEN ? AND ?
+     GROUP BY a.id, a.operator_code, a.work_date, a.late_minutes`,
     [days[0].date, d]) : [];
   const secOf = (id, day) => {
     if (day === d) { const r = people.find((x) => x.id === id); return r && !['none', 'absent', 'off'].includes(r.status.key) ? r.workSec : null; }
@@ -316,7 +323,6 @@ async function attendance(date) {
     date: d, live, workDay,
     dateLabel: shortDay(`${d}T12:00:00Z`),
     prev: addDays(d, -1), next: live ? null : addDays(d, 1),
-    idleMinutes: p.targets.idle,
     shiftLabel: sh ? `Shift ${decLabel(sh.startDec)} to ${decLabel(sh.endDec)} · late after ${decLabel(timeToDec(sh.lateAfter))}` : '',
     axis: { start: sh ? sh.startDec - 0.15 : 8.85, end: sh ? sh.endDec + 0.1 : 17.6, first: sh ? Math.floor(sh.startDec) : 9, last: sh ? Math.floor(sh.endDec) : 17 },
     nowAt: live ? nowDec : null,
@@ -327,8 +333,8 @@ async function attendance(date) {
       lateNote: late.map((r) => `${r.name} ${r.login} (${r.lateMin} min)`).join(' · ') || 'nobody late',
       work: durOr(workTotal),
       workNote: (inToday.length ? `average ${durOr(workTotal / inToday.length)} a person` : 'nobody worked') + (sum('overtimeSec') >= 60 ? ` · overtime ${dur(sum('overtimeSec'))}` : ''),
-      breaks: durOr(sum('breakSec') + sum('idleSec')),
-      breaksNote: `break ${durOr(sum('breakSec'))} · auto break ${durOr(sum('idleSec'))}`,
+      breaks: durOr(sum('breakSec')),
+      breaksNote: inToday.length ? `average ${durOr(sum('breakSec') / inToday.length)} a person` : '',
     },
     people,
     days: days.map((x) => ({ n: x.n, off: x.off, label: x.date.slice(8), date: x.date })),
@@ -575,8 +581,8 @@ async function settings() {
   const checks = await q('SELECT * FROM quality_checks ORDER BY sort_order');
   return {
     project: { name: p.name, startDate: p.startDate, totalDays: p.totalDays, totalBooks: p.totalBooks },
-    shift: p.shift ? { start: p.shift.start.slice(0, 5), end: p.shift.end.slice(0, 5), lateAfter: p.shift.lateAfter.slice(0, 5), lunchStart: (p.shift.lunchStart || '').slice(0, 5), lunchEnd: (p.shift.lunchEnd || '').slice(0, 5), workDays: p.shift.workDays } : null,
-    targets: p.settingsRows.map((t) => ({ key: t.setting_key, label: t.label, sub: t.sub, value: t.value, type: t.value_type })),
+    shift: p.shift ? { start: p.shift.start.slice(0, 5), end: p.shift.end.slice(0, 5), lateAfter: p.shift.lateAfter.slice(0, 5), workDays: p.shift.workDays } : null,
+    targets: p.settingsRows.filter((t) => t.setting_key !== 'idle').map((t) => ({ key: t.setting_key, label: t.label, sub: t.sub, value: t.value, type: t.value_type })),
     checks: checks.map((c) => ({ key: c.check_key, label: c.label, sub: c.description, on: !!c.enabled })),
     lists: { publishers: n(lists.pub), publishersPending: n(lists.pubPending), authors: n(lists.aut), authorsPending: n(lists.autPending), corrections: n(lists.corr) },
   };
@@ -607,12 +613,11 @@ async function saveProject(user, body) {
 async function saveShift(user, body) {
   const v = body || {};
   for (const k of ['start', 'end', 'lateAfter']) if (!TIME.test(v[k] || '')) throw bad('Times must look like 09:00.');
-  for (const k of ['lunchStart', 'lunchEnd']) if (v[k] && !TIME.test(v[k])) throw bad('Times must look like 13:00.');
   if (v.end <= v.start) throw bad('The shift must end after it starts.');
   if (v.lateAfter < v.start || v.lateAfter > v.end) throw bad('"Late after" must be inside the shift.');
   const days = (Array.isArray(v.workDays) ? v.workDays : []).filter((d) => ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'].includes(d));
   if (!days.length) throw bad('Pick at least one working day.');
-  const change = { start_time: v.start, end_time: v.end, late_after: v.lateAfter, lunch_start: v.lunchStart || null, lunch_end: v.lunchEnd || null, work_days: days.join(',') };
+  const change = { start_time: v.start, end_time: v.end, late_after: v.lateAfter, lunch_start: null, lunch_end: null, work_days: days.join(',') };
   const [r] = await db().query('UPDATE shifts SET ? WHERE project_id = 1', [change]);
   if (!r.affectedRows) await db().query('INSERT INTO shifts SET ?', [{ project_id: 1, name: 'Day shift', ...change }]);
   await audit(user, 'shift.update', 'shift', 1, undefined, change);
@@ -621,15 +626,14 @@ async function saveTarget(user, key, value) {
   const t = await one('SELECT * FROM settings WHERE project_id = 1 AND setting_key = ?', [key]);
   if (!t) throw bad('Not found.', 404);
   const v = String(value ?? '').trim();
-  if (t.value_type === 'number' || t.value_type === 'percent' || (t.value_type === 'minutes' && key !== 'break')) {
+  if (t.value_type === 'number' || t.value_type === 'percent' || t.value_type === 'minutes') {
     // A plain number ("1,200", "95", "95 %", "10 min"); text that merely contains digits ("abc5") is refused
     const m = /^([\d,]{1,12}(?:\.\d{1,2})?)\s*(%|[a-z]{0,10})$/i.exec(v);
     const x = m ? Number(m[1].replace(/,/g, '')) : NaN;
     if (t.value_type === 'minutes' && Number.isFinite(x) && (x < 1 || x > 1440)) throw bad(`${t.label} must be from 1 to 1440 minutes.`);
     if (!Number.isFinite(x) || x < 0 || (t.value_type === 'percent' && x > 100)) throw bad(`${t.label} must be a number${t.value_type === 'percent' ? ' from 0 to 100' : ''}.`);
   }
-  if (key === 'break' && !/^\d{1,3}(\+\d{1,3})?$/.test(v.replace(/\s/g, ''))) throw bad('Break allowance looks like 30+15 (lunch + other breaks, in minutes).');
-  await db().query('UPDATE settings SET value = ?, updated_by = ? WHERE project_id = 1 AND setting_key = ?', [v.replace(/\s/g, key === 'break' ? '' : ' ').slice(0, 100), user.id, key]);
+  await db().query('UPDATE settings SET value = ?, updated_by = ? WHERE project_id = 1 AND setting_key = ?', [v.replace(/\s+/g, ' ').slice(0, 100), user.id, key]);
   await audit(user, 'settings.update', 'setting', key, t.value, v);
 }
 /* ===================================================================== Operators (create and manage) */
@@ -878,9 +882,47 @@ async function listChange(user, kind, id, action) {
 }
 
 /* ===================================================================== Alerts (bell) */
+/**
+ * The bell: what needs the admin's attention.
+ *   now     live problems on the floor (the same as Live floor): break over the allowance, not saving
+ *   today   late logins
+ *   earlier notes kept in the alerts table (an operator's question on a sent-back record), newest first
+ * Each item: { id, kind, tone, title, who, text, when, link, read }. The red count = live problems + unread notes.
+ */
+const ALERT_INFO = {
+  long_break: { title: 'Break over the allowance', tone: 'amber', link: '/admin/live-floor' },
+  no_save: { title: 'No record saved for a while', tone: 'amber', link: '/admin/live-floor' },
+  late_login: { title: 'Late login', tone: 'amber', link: '/admin/attendance' },
+  left_early: { title: 'Left early', tone: 'amber', link: '/admin/attendance' },
+  sent_back: { title: 'Question on a sent-back record', tone: 'blue', link: '/admin/review-queue' },
+  low_rft: { title: 'Error-free % is low', tone: 'red', link: '/admin/overview' },
+  system: { title: 'System', tone: 'gray', link: null },
+};
 async function alerts() {
-  const rows = await q('SELECT a.*, u.full_name FROM alerts a LEFT JOIN users u ON u.code = a.operator_code ORDER BY a.read_at IS NULL DESC, a.created_at DESC LIMIT 30');
-  return { unread: rows.filter((r) => !r.read_at).length, items: rows.map((r) => ({ id: r.id, message: r.message, severity: r.severity, when: `${dayMonth(r.created_at)}, ${timeLabel(r.created_at)}`, read: !!r.read_at })) };
+  const p = await getProject();
+  const [st, rows] = await Promise.all([
+    floorState(p),
+    q('SELECT a.*, u.full_name FROM alerts a LEFT JOIN users u ON u.code = a.operator_code ORDER BY a.read_at IS NULL DESC, a.created_at DESC LIMIT 30'),
+  ]);
+  const item = (kind, x) => ({ kind, tone: ALERT_INFO[kind]?.tone || 'gray', title: ALERT_INFO[kind]?.title || 'Notice', link: ALERT_INFO[kind]?.link || null, ...x });
+  const now = st.filter((o) => o.alertKind && !o.now.out)
+    .map((o) => item(o.alertKind, { id: `now-${o.id}`, who: o.name, text: o.alertText, when: 'Now', read: false }));
+  const today = st.filter((o) => o.att?.login_at && o.att.late_minutes > 0)
+    .map((o) => item('late_login', { id: `late-${o.id}`, who: o.name, text: `Logged in at ${timeLabel(o.att.login_at)}, ${o.att.late_minutes} min after the shift start.`, when: `Today, ${timeLabel(o.att.login_at)}`, read: true }));
+  const earlier = rows.map((r) => item(r.alert_type, {
+    id: r.id, who: r.full_name || '',
+    // Stored messages start with the operator's name ("Ravi asks about …"); the name is shown on its own line
+    text: r.full_name && r.message.startsWith(`${r.full_name} `) ? r.message.slice(r.full_name.length + 1).replace(/^./, (c) => c.toUpperCase()) : r.message,
+    when: `${r.created_at && localDate(new Date(r.created_at)) === p.today ? 'Today' : dayMonth(r.created_at)}, ${timeLabel(r.created_at)}`, read: !!r.read_at,
+  }));
+  return {
+    unread: now.length + earlier.filter((x) => !x.read).length,
+    groups: [
+      { key: 'now', label: 'Needs attention now', items: now },
+      { key: 'today', label: 'Late logins today', items: today },
+      { key: 'notes', label: 'Messages from operators', items: earlier },
+    ].filter((g) => g.items.length),
+  };
 }
 
 /* ===================================================================== Routes */

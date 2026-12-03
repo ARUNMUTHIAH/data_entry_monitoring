@@ -111,7 +111,6 @@ function projectErrors(v) {
 }
 function targetError(t, raw) {
   const v = String(raw ?? '').trim();
-  if (t.key === 'break') return /^\d{1,3}(\+\d{1,3})?$/.test(v.replace(/\s/g, '')) ? null : 'Looks like 30+15 (lunch + other breaks, minutes).';
   if (!['number', 'percent', 'minutes'].includes(t.type || t.valueType || 'number')) return v.length > 100 ? 'At most 100 characters.' : null;
   if (!v) return 'Required.';
   const m = /^([\d,]{1,12}(?:\.\d{1,2})?)\s*(%|[a-z]{0,10})$/i.exec(v);
@@ -221,7 +220,7 @@ function AccessionCard() {
       <button className="btn btn-sm btn-primary" disabled={busy} onClick={save}>{busy ? 'Saving…' : 'Save'}</button>
     </span>}>
       <div className="tiny muted" style={{ marginBottom: 4, lineHeight: 1.45 }}>
-        Automatic: the system gives the next free number when a record is saved. Operators cannot type or change it, so no number is ever used twice.
+        Given automatically on save.
       </div>
       {row('Start from (next number)', data.highestUsed ? `Highest used: ${data.highestUsed}` : 'No numbers used yet',
         <input className="set-input" type="number" min={1} step={1} style={{ width: 120 }} value={v.next} onChange={set('next')} />,
@@ -242,7 +241,7 @@ function AccessionCard() {
 
 const DAYS = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
 function ShiftCard({ s, onSave }) {
-  const [v, setV] = useState(s || { start: '09:00', end: '17:30', lateAfter: '09:30', lunchStart: '13:00', lunchEnd: '13:30', workDays: DAYS.slice(0, 6) });
+  const [v, setV] = useState(s || { start: '09:00', end: '17:30', lateAfter: '09:30', workDays: DAYS.slice(0, 6) });
   const dirty = JSON.stringify(v) !== JSON.stringify(s);
   const t = (k, label) => (
     <div className="set-row">
@@ -255,8 +254,6 @@ function ShiftCard({ s, onSave }) {
       {t('start', 'Starts')}
       {t('end', 'Ends')}
       {t('lateAfter', 'Late after')}
-      {t('lunchStart', 'Lunch from')}
-      {t('lunchEnd', 'Lunch to')}
       <div className="small" style={{ margin: '8px 0 6px' }}>Working days</div>
       <div className="row" style={{ gap: 4, flexWrap: 'wrap' }}>
         {DAYS.map((d) => (
@@ -346,9 +343,7 @@ function RfidReaderCard() {
     <Card title="RFID reader" right={data ? <span className="tiny muted">{count} of {ops.length} operators</span> : null}>
       <div className="small bold">Write accession number to the tag</div>
       <div className="tiny muted" style={{ marginTop: 2, lineHeight: 1.5 }}>
-        Turn on only for operators whose PC has the reader connected and the reader agent running (npm run reader).
-        On: after Save, the operator places the book's tag on the reader and the accession number is written to it.
-        Off: records save as usual, with no tag screen.
+        Only for PCs with the reader connected.
       </div>
       {error && <div className="tiny" style={{ marginTop: 8, color: 'var(--red, #c0392b)' }}>{error}</div>}
       {!data && !error && <div className="tiny muted" style={{ marginTop: 8 }}>Loading…</div>}

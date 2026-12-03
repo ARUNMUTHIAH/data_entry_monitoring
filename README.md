@@ -65,16 +65,13 @@ Production: `npm run build` then `npm start`. The server then serves the built R
 - **Edit.** My records → Edit. For a batch, changes can go to every copy at once. Drafts take no accession number.
 - **Form settings** are saved in MySQL (`form_config`); mandatory fields and validation are enforced by the server too.
 
-## Attendance and auto break
+## Attendance and breaks
 
-- **Working** = logged in and using the keyboard or mouse. Only this counts as working hours.
-- **Break** = the operator pressed *Take a break*.
-- **Auto break** = no keyboard or mouse on the operator screen for the limit in Settings ("Auto break after no activity for",
-  default 10 min). The operator screen reports activity every 30 s; the server marks the quiet time as auto break from the
-  last activity, and turns it back into working time at the next key press. A sweep every minute does the same when the
-  screen stops reporting (browser closed, computer asleep).
+- **Working** = logged in and not on a break. Only this counts as working hours.
+- **Break** = from *Take a break* until *End break* (lunch too). There is no fixed lunch time and no automatic break:
+  a break is only what the operator takes. The screen is locked during a break.
 - **No logout**: a day left open is closed at the operator's last activity (shown as "no logout" on Attendance).
-- A4 Attendance shows how time is counted, each person's status now, login/logout, working, break and auto break, and the
+- A4 Attendance shows how time is counted, each person's status now, login/logout, working and break, and the
   timeline; click a person for each block of time. The day-by-day grid shows working hours with totals.
 
 ## Pay by person
@@ -94,9 +91,9 @@ any dates), with a total row, a short "how to read this" note, Download (CSV for
 
 | Report | Answers |
 |---|---|
-| Work done by operator | days worked, working hours, books entered / accepted / flagged, right first time, books per hour |
+| Work done by operator | employment type, days present, active work hours, books entered / approved by reviewer / with errors, error-free %, speed (books / hour) |
 | Day by day | operators present, hours, books, the day's target and whether it was met |
-| Attendance | working days, present, absent, late, average login, left early, no logout, working / break / auto break hours |
+| Attendance | working days, present, absent, late, average login, left early, no logout, working / break hours |
 | Quality and review | flags by kind per operator, sent back, not fixed yet, most common mistake |
 | Payment | earned up to the date, paid in the period, paid in total, due now |
 | By contractor | the same work and money added up per contractor (and per office referral / own contract / staff) |
@@ -154,7 +151,7 @@ Times are stored in UTC; the report views show Indian time.
 server/
   index.js    Express REST API (/api/...)
   auth.js     logins and sessions (scrypt passwords, hashed tokens)
-  shift.js    project, shift, targets, attendance (login, breaks, auto break, end of shift)
+  shift.js    project, shift, targets, attendance (login, breaks, end of shift)
   pay.js      contractors, work basis and pay terms, pay by person for a period
   workflow.js flags, review status, spot checks, DDC questions after each save
   operatorApi.js / adminApi.js  the screens' data, calculated from the database

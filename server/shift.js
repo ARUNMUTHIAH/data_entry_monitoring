@@ -1,6 +1,6 @@
 // Project, shift times, targets and attendance (login, breaks, end of shift), all from MySQL.
 import { db } from './db.js';
-import { localDate, localToDate, timeToDec, daysBetween, addDays, weekdayOf, timeLabel, TZ_OFFSET } from './time.js';
+import { localDate, localToDate, timeToDec, daysBetween, addDays, weekdayOf, timeLabel, TZ_OFFSET, dur } from './time.js';
 
 const num = (v, d = 0) => { const n = parseFloat(String(v ?? '').replace(/[^0-9.]/g, '')); return Number.isFinite(n) ? n : d; };
 
@@ -14,7 +14,8 @@ export async function getProject(projectId = 1) {
     pool.query('SELECT * FROM score_weights WHERE project_id = ?', [projectId]),
   ]);
   const s = Object.fromEntries(settings.map((r) => [r.setting_key, r.value]));
-  const breakParts = String(s.break || '30+15').split('+').map((x) => num(x));
+  // Break allowance in minutes ("30+15" from before lunch was removed: the parts are added up)
+  const breakAllow = String(s.break || '45').split('+').reduce((n, x) => n + num(x), 0);
   const today = localDate();
   const start = p?.start_date || today;
   const day = Math.max(1, daysBetween(start, today) + 1);
@@ -26,12 +27,12 @@ export async function getProject(projectId = 1) {
     day, today,
     shift: shift ? {
       id: shift.id, start: shift.start_time, end: shift.end_time, lateAfter: shift.late_after,
-      lunchStart: shift.lunch_start, lunchEnd: shift.lunch_end, breakMinutes: shift.break_minutes, idleMinutes: shift.idle_minutes,
+      breakMinutes: shift.break_minutes,
       startDec: timeToDec(shift.start_time), endDec: timeToDec(shift.end_time), workDays: String(shift.work_days || '').split(',').filter(Boolean),
     } : null,
     targets: {
       daily: num(s.daily, 0), rft: num(s.rft, 95), hourly: num(s.hourly, 0),
-      idle: num(s.idle, shift?.idle_minutes || 10), lunchMin: breakParts[0] || 0, breakMin: breakParts[1] ?? 0,
+      breakMin: breakAllow,
       fullDayHours: num(s.full_day_hours, 6), halfDayHours: num(s.half_day_hours, 3),
     },
     settingsRows: settings,
@@ -57,9 +58,10 @@ export async function projectCounts(projectId = 1) {
    On a working day:
    - Working time counts from the shift start: logging in earlier is "away" (not counted) until the start.
    - Late: a first login after "Late after" is late by the minutes from the shift start.
-   - Lunch: the lunch time is a break by itself (kind "lunch"), whatever the operator is doing.
+   - Breaks (lunch too) are taken by the operator with "Take a break" and ended with "End break". Nothing is a break by itself.
    - End: logging out before the end is "left early"; working time after the end is overtime.
-   On a day off: no late, no left early, no lunch, and all working time is overtime. */
+   On a day off: no late, no left early, and all working time is overtime.
+   Days from before this change may hold "lunch" and "idle" (auto break) time: both are counted as break. */
 
 /** True when `date` (YYYY-MM-DD) is a working day of the shift (no shift set: every day). */
 export function isWorkDay(project, date) {
@@ -71,19 +73,14 @@ export function isWorkDay(project, date) {
 export function shiftTimes(project, date) {
   const sh = project?.shift;
   if (!sh || !isWorkDay(project, date)) return null;
-  const lunch = sh.lunchStart && sh.lunchEnd && sh.lunchEnd > sh.lunchStart;
-  return {
-    start: localToDate(date, sh.start), end: localToDate(date, sh.end),
-    lunchStart: lunch ? localToDate(date, sh.lunchStart) : null, lunchEnd: lunch ? localToDate(date, sh.lunchEnd) : null,
-  };
+  return { start: localToDate(date, sh.start), end: localToDate(date, sh.end) };
 }
 
-/** What working time is at `at` by the shift: away (before the start), lunch, or entering. */
+/** What working time is at `at` by the shift: away (before the start) or entering. */
 function scheduledKind(project, date, at = new Date()) {
   const t = shiftTimes(project, date);
   if (!t) return 'entering';
   if (at < t.start) return 'away';
-  if (t.lunchStart && at >= t.lunchStart && at < t.lunchEnd) return 'lunch';
   return 'entering';
 }
 
@@ -116,8 +113,8 @@ async function recompute(conn, attId) {
   await conn.query(
     `UPDATE attendance_days a SET
        entering_seconds = (SELECT COALESCE(SUM(TIMESTAMPDIFF(SECOND, started_at, COALESCE(ended_at, UTC_TIMESTAMP()))), 0) FROM activity_segments WHERE attendance_id = a.id AND kind = 'entering'),
-       break_seconds    = (SELECT COALESCE(SUM(TIMESTAMPDIFF(SECOND, started_at, COALESCE(ended_at, UTC_TIMESTAMP()))), 0) FROM activity_segments WHERE attendance_id = a.id AND kind IN ('break','lunch')),
-       idle_seconds     = (SELECT COALESCE(SUM(TIMESTAMPDIFF(SECOND, started_at, COALESCE(ended_at, UTC_TIMESTAMP()))), 0) FROM activity_segments WHERE attendance_id = a.id AND kind = 'idle')
+       break_seconds    = (SELECT COALESCE(SUM(TIMESTAMPDIFF(SECOND, started_at, COALESCE(ended_at, UTC_TIMESTAMP()))), 0) FROM activity_segments WHERE attendance_id = a.id AND kind IN ('break','lunch','idle')),
+       idle_seconds     = 0
      WHERE a.id = ?`, [attId]);
 }
 
@@ -146,8 +143,8 @@ export async function startShift(user, project) {
        ON DUPLICATE KEY UPDATE logout_at = NULL, left_early = 0, last_active_at = UTC_TIMESTAMP()`,
       [user.id, date, project.shift?.id || null, o?.computer_id || null, lateMin]);
     const [[a]] = await conn.query('SELECT id FROM attendance_days WHERE operator_code = ? AND work_date = ? FOR UPDATE', [user.id, date]);
-    // Logging in starts working time (a break or auto break left open earlier is closed now). By the shift:
-    // before the start it is "away" until the start, in the lunch time it is lunch until the lunch ends.
+    // Logging in starts working time (a break left open earlier is closed now). Before the shift start it is
+    // "away" until the start.
     const want = scheduledKind(project, date);
     const open = await openSegment(conn, a.id);
     if (open && open.kind !== want) await closeOpen(conn, a.id);
@@ -163,6 +160,15 @@ export async function ensureShiftToday(user, project) {
   if (!a) await startShift(user, project);
 }
 
+/** 'break' when the operator is on a break right now, else null. Used to refuse work during a break. */
+export async function breakNow(code) {
+  const pool = db();
+  const [[s]] = await pool.query(
+    `SELECT s.kind FROM attendance_days a JOIN activity_segments s ON s.attendance_id = a.id AND s.ended_at IS NULL
+     WHERE a.operator_code = ? AND a.work_date = ? AND a.logout_at IS NULL ORDER BY s.id DESC LIMIT 1`, [code, localDate()]);
+  return s && s.kind === 'break' ? 'break' : null;
+}
+
 /** Take a break / end the break. Returns { onBreak }. */
 export async function toggleBreak(code, want) {
   const conn = await db().getConnection();
@@ -172,33 +178,42 @@ export async function toggleBreak(code, want) {
     if (!a) throw Object.assign(new Error('Your shift has not started. Log in again.'), { status: 409, code: 'NO_SHIFT' });
     if (a.logout_at) throw Object.assign(new Error('Your shift has already ended. Log in again to start working.'), { status: 409, code: 'SHIFT_ENDED' });
     const open = await openSegment(conn, a.id);
-    // The shift decides these: before the start nothing counts yet, and lunch time is already a break
-    const t = shiftTimes(await getProject(), localDate());
+    // Before the shift start nothing counts yet
+    const project = await getProject();
+    const t = shiftTimes(project, localDate());
     if (open?.kind === 'away' && t) throw Object.assign(new Error(`Your shift starts at ${timeLabel(t.start)}. Working time starts then.`), { status: 409, code: 'BEFORE_SHIFT', expose: true });
-    if (open?.kind === 'lunch' && t?.lunchEnd) throw Object.assign(new Error(`It is lunch time until ${timeLabel(t.lunchEnd)}. It already counts as a break.`), { status: 409, code: 'LUNCH', expose: true });
     const onBreakNow = open?.kind === 'break';
     const toBreak = want === undefined || want === null ? !onBreakNow : !!want;
     // Already in the state asked for (e.g. a double click): nothing to change
     if (toBreak === onBreakNow && open) { await conn.commit(); return { onBreak: onBreakNow, since: open.started_at }; }
     await closeOpen(conn, a.id);
-    await conn.query('INSERT INTO activity_segments (attendance_id, kind, started_at) VALUES (?, ?, UTC_TIMESTAMP())', [a.id, toBreak ? 'break' : 'entering']);
+    // Back from a break: working time (or "away" before the shift start)
+    const kind = toBreak ? 'break' : scheduledKind(project, localDate());
+    await conn.query('INSERT INTO activity_segments (attendance_id, kind, started_at) VALUES (?, ?, UTC_TIMESTAMP())', [a.id, kind]);
     await conn.query('UPDATE attendance_days SET last_active_at = UTC_TIMESTAMP() WHERE id = ?', [a.id]);
     await conn.query('INSERT INTO operator_events (operator_code, event_type) VALUES (?, ?)', [code, toBreak ? 'break_start' : 'break_end']);
     await recompute(conn, a.id);
     await conn.commit();
-    return { onBreak: toBreak, since: new Date() };
+    return { onBreak: toBreak, since: new Date(), state: kind };
   } catch (e) { await conn.rollback(); throw e; } finally { conn.release(); }
 }
 
 /** End of shift (or a logout): time stops, the logout time and the note are kept. */
 export async function endShift(code, project, note = null) {
-  const date = localDate();
   const conn = await db().getConnection();
   try {
     await conn.beginTransaction();
-    const [[a]] = await conn.query('SELECT * FROM attendance_days WHERE operator_code = ? AND work_date = ? FOR UPDATE', [code, date]);
-    if (!a) { await conn.commit(); return null; }
-    if (!a.logout_at) await syncIdle(conn, a, idleLimit(project));
+    // The day still open (a shift that ran past midnight is still yesterday's row), else today's
+    const [[a]] = await conn.query(
+      'SELECT * FROM attendance_days WHERE operator_code = ? AND work_date <= ? ORDER BY logout_at IS NULL DESC, work_date DESC LIMIT 1 FOR UPDATE',
+      [code, localDate()]);
+    // Already ended (e.g. End shift, then the logout call): keep the first logout time, only add a note
+    if (!a || a.logout_at) {
+      if (a && note) await conn.query('UPDATE attendance_days SET end_note = ? WHERE id = ?', [String(note).slice(0, 500), a.id]);
+      await conn.commit();
+      return a?.id ?? null;
+    }
+    const date = String(a.work_date).slice(0, 10); // DATE columns come back as 'YYYY-MM-DD'
     await closeOpen(conn, a.id);
     const st = shiftTimes(project, date);
     const early = st ? Date.now() < st.end.getTime() : false; // a day off has no end to leave early from
@@ -210,15 +225,10 @@ export async function endShift(code, project, note = null) {
   } catch (e) { await conn.rollback(); throw e; } finally { conn.release(); }
 }
 
-/* ---------------- Automatic break (system idle) ----------------
-   The operator screen reports keyboard / mouse activity every 30 seconds (recordActivity).
-   No activity for the idle limit (Settings > "Auto break after no activity for") turns the time into an
-   "idle" segment = auto break, starting at the last activity. The first key press or mouse move turns it
-   back into working time. A sweep every minute does the same for screens that stopped reporting
-   (browser closed, computer asleep) and closes days that were never logged out. */
-
-/** Idle limit in seconds. */
-export const idleLimit = (project) => Math.max(1, Number(project?.targets?.idle) || 10) * 60;
+/* ---------------- Activity ----------------
+   The operator screen reports keyboard / mouse activity every 30 seconds (recordActivity). It is kept as the
+   last sign of work, used to close a day that was never logged out. It does not make a break: breaks are only
+   the ones the operator takes. */
 
 /** Ends the open segment at `at` and starts `kind` there. A segment that would be empty just changes kind. */
 async function switchTo(conn, attId, open, kind, at) {
@@ -230,66 +240,35 @@ async function switchTo(conn, attId, open, kind, at) {
 }
 
 /**
- * Working <-> auto break, from the last activity of the day `a` (an attendance_days row, locked).
- * A manual break is left alone. Returns the kind of the open segment afterwards.
- */
-async function syncIdle(conn, a, limitSec) {
-  const open = await openSegment(conn, a.id);
-  if (!open || !['entering', 'idle'].includes(open.kind)) return open?.kind || null;
-  const [[{ now }]] = await conn.query('SELECT UTC_TIMESTAMP() now');
-  const last = new Date(a.last_active_at || a.login_at || open.started_at);
-  const quiet = (new Date(now) - last) / 1000;
-  const at = new Date(Math.max(last.getTime(), new Date(open.started_at).getTime()));
-  if (open.kind === 'entering' && quiet >= limitSec) {
-    await switchTo(conn, a.id, open, 'idle', at);
-    await conn.query("INSERT INTO operator_events (operator_code, event_type, occurred_at) VALUES (?, 'idle_start', ?)", [a.operator_code, at]);
-    return 'idle';
-  }
-  if (open.kind === 'idle' && quiet < limitSec) {
-    await switchTo(conn, a.id, open, 'entering', at);
-    await conn.query("INSERT INTO operator_events (operator_code, event_type, occurred_at) VALUES (?, 'idle_end', ?)", [a.operator_code, at]);
-    return 'entering';
-  }
-  return open.kind;
-}
-
-/**
  * Heartbeat from the operator screen. idleSeconds = seconds since the last key press / mouse move there.
- * Returns { state: 'entering' | 'idle' | 'break' | 'out', idleMinutes }.
+ * Returns { state: 'entering' | 'break' | 'out' }.
  */
-export async function recordActivity(code, idleSeconds, project) {
+export async function recordActivity(code, idleSeconds) {
   const idle = Math.max(0, Math.min(86400, Math.round(Number(idleSeconds) || 0)));
-  const limit = idleLimit(project);
   const conn = await db().getConnection();
   try {
     await conn.beginTransaction();
-    const [[a0]] = await conn.query('SELECT id, logout_at FROM attendance_days WHERE operator_code = ? AND work_date = ? FOR UPDATE', [code, localDate()]);
-    if (!a0 || a0.logout_at) { await conn.commit(); return { state: 'out', idleMinutes: limit / 60 }; }
+    const [[a]] = await conn.query('SELECT id, logout_at FROM attendance_days WHERE operator_code = ? AND work_date = ? FOR UPDATE', [code, localDate()]);
+    if (!a || a.logout_at) { await conn.commit(); return { state: 'out' }; }
     // Keep the newest of what is stored and what the screen reports
     await conn.query(
       'UPDATE attendance_days SET last_active_at = GREATEST(COALESCE(last_active_at, login_at, UTC_TIMESTAMP()), UTC_TIMESTAMP() - INTERVAL ? SECOND) WHERE id = ?',
-      [idle, a0.id]);
-    const [[a]] = await conn.query('SELECT * FROM attendance_days WHERE id = ?', [a0.id]);
-    const kind = await syncIdle(conn, a, limit);
+      [idle, a.id]);
+    const open = await openSegment(conn, a.id);
     await recompute(conn, a.id);
     await conn.commit();
-    return { state: kind === 'idle' ? 'idle' : kind === 'break' || kind === 'lunch' ? 'break' : 'entering', idleMinutes: limit / 60 };
+    return { state: open?.kind === 'break' ? 'break' : 'entering' };
   } catch (e) { await conn.rollback(); throw e; } finally { conn.release(); }
 }
 
 const sqlDay = (col) => `DATE(CONVERT_TZ(${col}, '+00:00', '${TZ_OFFSET}'))`;
 
-/** Runs every minute: auto break for screens that went quiet, and closing days left open overnight. */
+/** Runs every minute: working time at the shift start, and closing days left open overnight. */
 export async function sweepAttendance() {
   const project = await getProject();
-  const limit = idleLimit(project);
   const today = localDate();
   const pool = db();
-  // 1. Still logged in today and working, but no activity heard for the idle limit
-  const [quiet] = await pool.query(
-    `SELECT DISTINCT a.id FROM attendance_days a JOIN activity_segments s ON s.attendance_id = a.id AND s.ended_at IS NULL AND s.kind = 'entering'
-     WHERE a.work_date = ? AND a.logout_at IS NULL AND COALESCE(a.last_active_at, a.login_at) < UTC_TIMESTAMP() - INTERVAL ? SECOND`, [today, limit]);
-  // 2. An earlier day with no logout: logout = last activity of that day; the time after it is not counted
+  // An earlier day with no logout: logout = last activity of that day; the time after it is not counted
   const [stale] = await pool.query('SELECT id FROM attendance_days WHERE work_date < ? AND logout_at IS NULL AND login_at IS NOT NULL', [today]);
   const each = async (id, fn) => {
     const conn = await pool.getConnection();
@@ -300,11 +279,10 @@ export async function sweepAttendance() {
       await conn.commit();
     } catch (e) { await conn.rollback(); console.error('Attendance sweep:', e.message); } finally { conn.release(); }
   };
-  for (const { id } of quiet) await each(id, async (conn, a) => { await syncIdle(conn, a, limit); await recompute(conn, a.id); });
-  // 3. Shift times, for everyone logged in today: "away" becomes working time at the shift start, working time
-  //    becomes lunch at the lunch start, and lunch becomes working time again at the lunch end (each at the exact time)
+  // For everyone logged in today: "away" becomes working time at the shift start. A lunch or auto break still
+  // open from before these were removed becomes working time now.
   const t = shiftTimes(project, today);
-  if (t) {
+  {
     const [open] = await pool.query(
       `SELECT DISTINCT a.id FROM attendance_days a JOIN activity_segments s ON s.attendance_id = a.id AND s.ended_at IS NULL
        WHERE a.work_date = ? AND a.logout_at IS NULL AND s.kind IN ('away','entering','idle','lunch')`, [today]);
@@ -314,13 +292,10 @@ export async function sweepAttendance() {
         const seg = await openSegment(conn, a.id);
         if (!seg) return;
         const want = scheduledKind(project, today, now);
-        if (seg.kind === want || seg.kind === 'break') return;
-        if (want === 'lunch' && (seg.kind === 'entering' || seg.kind === 'idle')) {
-          await switchTo(conn, a.id, seg, 'lunch', t.lunchStart);
+        if (seg.kind === 'lunch' || seg.kind === 'idle') {
+          await switchTo(conn, a.id, seg, want, now);
         } else if (seg.kind === 'away' && want !== 'away') {
-          await switchTo(conn, a.id, seg, 'entering', t.start);
-        } else if (seg.kind === 'lunch' && want !== 'lunch') {
-          await switchTo(conn, a.id, seg, 'entering', t.lunchEnd);
+          await switchTo(conn, a.id, seg, 'entering', t ? t.start : now);
         } else return;
         await recompute(conn, a.id);
       });
@@ -351,13 +326,37 @@ export async function segmentsOf(attIds) {
 
 /** Seconds of each kind in a list of segments, counting an open segment up to now. */
 export function totals(segs = []) {
-  const t = { entering: 0, break: 0, idle: 0 }; // working, "Take a break", auto break (system idle)
+  const t = { entering: 0, break: 0 }; // working, break (older lunch and auto break time counts as break)
   for (const s of segs) {
     const sec = Math.max(0, ((s.ended_at ? new Date(s.ended_at) : new Date()) - new Date(s.started_at)) / 1000);
     if (s.kind === 'away') continue; // logged in before the shift start: not counted
-    if (s.kind === 'entering') t.entering += sec; else if (s.kind === 'idle') t.idle += sec; else t.break += sec;
+    if (s.kind === 'entering') t.entering += sec; else t.break += sec;
   }
   return t;
+}
+
+/**
+ * Every break in a day, in order, each with its start, end and length (older lunch and auto break time too).
+ * Pieces of the same kind that touch are joined into one break. Breaks under 30 seconds are left out.
+ */
+const BREAK_KINDS = { break: 'Break', lunch: 'Break', idle: 'Break' };
+export function breakList(segs = []) {
+  const out = [];
+  for (const s of segs) {
+    if (!BREAK_KINDS[s.kind]) continue;
+    const start = new Date(s.started_at);
+    const end = s.ended_at ? new Date(s.ended_at) : null;
+    const last = out[out.length - 1];
+    if (last && last.end && Math.abs(start - last.end) < 5000) { last.end = end; continue; }
+    out.push({ kind: 'break', start, end });
+  }
+  return out
+    .map((b) => ({ ...b, sec: Math.max(0, ((b.end || new Date()) - b.start) / 1000) }))
+    .filter((b) => b.sec >= 30)
+    .map((b) => ({
+      kind: 'break', code: 'b', label: 'Break',
+      from: timeLabel(b.start), to: b.end ? timeLabel(b.end) : 'now', sec: Math.round(b.sec), len: b.sec < 3600 ? `${Math.max(1, Math.round(b.sec / 60))} min` : dur(b.sec), open: !b.end,
+    }));
 }
 
 /** Working days of the project from the start date up to `until` (skipping days off). */

@@ -89,16 +89,23 @@ export function Topbar({ title, children }) {
   const [now, setNow] = useState(clock);
   const [alerts, setAlerts] = useState(null);
   const [open, setOpen] = useState(false);
+  const navigate = useNavigate();
   useEffect(() => {
     const t = setInterval(() => setNow(clock()), 30000);
-    api.get('/admin/alerts').then(setAlerts).catch(() => {});
-    return () => clearInterval(t);
+    const load = () => api.get('/admin/alerts').then(setAlerts).catch(() => {});
+    load();
+    const a = setInterval(load, 60000); // new problems on the floor show without reloading the page
+    return () => { clearInterval(t); clearInterval(a); };
   }, []);
   const toggle = async () => {
     const next = !open;
     setOpen(next);
-    if (next && alerts?.unread) { try { setAlerts(await api.post('/admin/alerts/read')); } catch { /* keep the list */ } }
+    // Opening marks the operators' messages as read (problems on the floor stay until they are over)
+    if (next && alerts?.groups?.some((g) => g.items.some((x) => !x.read && g.key === 'notes'))) {
+      try { setAlerts(await api.post('/admin/alerts/read')); } catch { /* keep the list */ }
+    }
   };
+  const go = (link) => { setOpen(false); if (link) navigate(link); };
   return (
     <header className="topbar">
       <button className="menu-btn" onClick={openMenu} aria-label="Open menu">☰</button>
@@ -110,13 +117,33 @@ export function Topbar({ title, children }) {
             <IconBell />{alerts?.unread > 0 && <span className="bell-dot">{alerts.unread}</span>}
           </button>
           {open && (
-            <div className="bell-menu">
-              <div className="bold small" style={{ marginBottom: 6 }}>Notifications</div>
-              {!alerts?.items?.length && <div className="tiny muted">Nothing yet.</div>}
-              {alerts?.items?.map((a) => (
-                <div key={a.id} className={`bell-item ${a.read ? '' : 'unread'}`}><div className="small">{a.message}</div><div className="tiny muted">{a.when}</div></div>
-              ))}
-            </div>
+            <>
+              <div className="bell-backdrop" onClick={() => setOpen(false)} />
+              <div className="bell-menu" role="dialog" aria-label="Notifications">
+                <div className="between" style={{ marginBottom: 4 }}>
+                  <b className="small">Notifications</b>
+                  <button type="button" className="btn btn-sm btn-ghost" onClick={() => setOpen(false)} aria-label="Close">✕</button>
+                </div>
+                {!alerts && <div className="tiny muted">Loading…</div>}
+                {alerts && !alerts.groups?.length && <div className="bell-empty small muted">All clear. Nothing needs your attention right now.</div>}
+                {alerts?.groups?.map((g) => (
+                  <div key={g.key} className="bell-group">
+                    <div className="bell-group-label">{g.label} <span className="muted">({g.items.length})</span></div>
+                    {g.items.map((a) => (
+                      <button type="button" key={a.id} className={`bell-item ${a.read ? '' : 'unread'} ${a.link ? 'link' : ''}`} onClick={() => go(a.link)} title={a.link ? 'Open' : undefined}>
+                        <div className="bell-item-head">
+                          <i className={`dot ${a.tone}`} />
+                          <span className="bell-title">{a.title}</span>
+                          <span className="tiny muted bell-when">{a.when}</span>
+                        </div>
+                        {a.who && <div className="small bell-who">{a.who}</div>}
+                        <div className="tiny bell-text">{a.text}</div>
+                      </button>
+                    ))}
+                  </div>
+                ))}
+              </div>
+            </>
           )}
         </div>
         <span className="topbar-clock">{now}</span>

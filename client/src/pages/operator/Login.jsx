@@ -71,7 +71,7 @@ export default function Login() {
             <h1>Welcome. Log in to start your work.</h1>
             <p>Operators go straight to their shift and new book records. Admins go to the dashboard, review queue and reports.</p>
             <div className="login-facts">
-              <Fact k="Shift" v={i.shift || '…'} s={i.lunch} />
+              <Fact k="Shift" v={i.shift || '…'} />
               <Fact k="Project" v={info ? `Day ${i.day}${i.totalDays ? ` of ${i.totalDays}` : ''}` : '…'} s={i.projectName || ''} />
               <Fact k="Books entered" v={info ? fmtUS(i.entered) : '…'} s={i.totalBooks ? `of ${fmtUS(i.totalBooks)} · ${pct}%` : ''} />
             </div>

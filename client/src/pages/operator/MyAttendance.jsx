@@ -1,7 +1,8 @@
-import { useEffect, useState } from 'react';
+import { Fragment, useEffect, useState } from 'react';
 import { useApi, userId } from '../../api.js';
 import { Card, Pill } from '../../components/ui.jsx';
 import { Pager } from './MyRecords.jsx';
+import BreakTimes from '../../components/BreakTimes.jsx';
 
 const iso = (d) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
 const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
@@ -46,6 +47,7 @@ export default function MyAttendance() {
     return () => clearInterval(t);
   }, [withToday, reload]);
 
+  const [open, setOpen] = useState(null); // date whose break times are shown
   const [page, setPage] = useState(1);
   const [perPage, setPerPage] = useState(25);
   useEffect(() => { setPage(1); }, [range.from, range.to, perPage]);
@@ -97,38 +99,61 @@ export default function MyAttendance() {
         <div className="card">
           <div className="stat-label">Working time</div>
           <div className="stat-value">{s ? s.entering : '…'}</div>
-          <div className="stat-sub" style={{ marginTop: 8 }}>{s?.overtime ? `of which overtime ${s.overtime} · ` : ''}Breaks and auto breaks not counted</div>
+          <div className="stat-sub" style={{ marginTop: 8 }}>{s?.overtime ? `of which overtime ${s.overtime} · ` : ''}Breaks not counted</div>
         </div>
       </div>
 
       <Card title={data ? `${dayText(data.from)} to ${dayText(data.to)}` : 'Attendance'}>
         {error && <div className="small muted">Could not load: {error}</div>}
         <div className="table-scroll"><table className="table">
-          <thead><tr><th>Date</th><th>Status</th><th>Logged in</th><th>Logged out</th><th>Working time</th><th title="Working time after the shift end, or on a day off">Overtime</th><th>Break</th><th>Auto break</th><th className="r">Copies saved</th></tr></thead>
+          <thead><tr>
+            <th>Date</th><th>Status</th><th>Logged in</th><th>Logged out</th>
+            <th title="Time from login (or the shift start) to logout, or to now while on shift">Time logged in</th>
+            <th title="Time logged in and not on a break">Working time</th>
+            <th title="Time from 'Take a break' to 'End break'">Break</th>
+            <th title="Working time after the shift end, or on a day off">Overtime</th>
+            <th className="r">Copies saved</th>
+          </tr></thead>
           <tbody>
             {pageDays.map((d) => {
               const [label, tone] = STATUS[d.status] || [d.status, 'gray'];
+              const own = (d.breaks || []).filter((b) => b.kind === 'break').length;
               return (
-                <tr key={d.date}>
+                <Fragment key={d.date}>
+                <tr className={d.login ? `clickable ${open === d.date ? 'hl' : ''}` : ''} onClick={d.login ? () => setOpen(open === d.date ? null : d.date) : undefined}
+                  title={d.login ? 'Click to see your break times' : undefined}>
                   <td style={{ whiteSpace: 'nowrap' }}><b>{dayText(d.date)}</b> <span className="muted small">{d.weekday}{d.date === today ? ' · today' : ''}</span></td>
-                  <td><Pill tone={tone}>{label}{d.status === 'late' ? ` · ${hm(d.lateMinutes)}` : ''}</Pill></td>
+                  <td>
+                    <Pill tone={tone}>{d.status === 'late' ? `Late by ${hm(d.lateMinutes)}` : label}</Pill>
+                    {d.status === 'late' && data?.shiftStart && <div className="tiny muted" style={{ marginTop: 2 }}>shift starts {data.shiftStart}</div>}
+                  </td>
                   <td>{d.login || <span className="muted">—</span>}</td>
                   <td>
                     {d.logout
                       ? <>{d.logout}{d.leftEarly && <span className="small" style={{ color: 'var(--red)' }}> · left early</span>}</>
-                      : <span className="muted">{d.onShift ? 'On shift' : '—'}</span>}
+                      : <span className="muted">{d.onShift ? 'Still on shift' : '—'}</span>}
                   </td>
+                  <td>{d.inOffice || <span className="muted">—</span>}{d.onShift && <div className="tiny muted">until now</div>}</td>
                   <td className="bold">{d.entering || <span className="muted">—</span>}</td>
+                  <td className="muted">{d.login ? hm(d.breakMin) : '—'}{own > 0 && <div className="tiny">{own} {own === 1 ? 'break' : 'breaks'}</div>}</td>
                   <td className={d.overtime ? 'bold' : 'muted'}>{d.overtime || '—'}</td>
-                  <td className="muted">{d.login ? hm(d.breakMin) : '—'}</td>
-                  <td className="muted">{d.login ? hm(d.autoBreakMin) : '—'}</td>
                   <td className="r">{d.saved || <span className="muted">0</span>}</td>
                 </tr>
+                {open === d.date && (
+                  <tr className="att-detail">
+                    <td colSpan={9}><BreakTimes list={d.breaks} empty="You took no breaks on this day." /></td>
+                  </tr>
+                )}
+                </Fragment>
               );
             })}
             {data && !days.length && <tr><td colSpan={9} className="muted">No days in these dates.</td></tr>}
           </tbody>
         </table></div>
+        <div className="tiny muted" style={{ marginTop: 8, lineHeight: 1.5 }}>
+          <b>Time logged in</b> = Working time + Break. <b>Late by</b> = how long after the shift start{data?.shiftStart ? ` (${data.shiftStart})` : ''} you logged in.
+          Click a day to see when you took each break.
+        </div>
         {days.length > 0 && <Pager page={cur} pages={pages} total={days.length} perPage={perPage} onPage={setPage} onPerPage={setPerPage} />}
       </Card>
     </div>

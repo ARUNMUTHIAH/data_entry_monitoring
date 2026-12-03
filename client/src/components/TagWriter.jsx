@@ -43,10 +43,12 @@ export default function TagWriter({ items, heading = 'Write accession to tag', o
     try {
       setSt({ step: 'working', msg: 'Checking the tag…' });
       const chk = await api.get(`/records/${it.key}/tag-check?tag=${encodeURIComponent(uid)}`);
-      setSt({ step: 'working', msg: `Writing ${chk.accession} to the tag. Keep it still on the reader…` });
+      // A tag that still has another book's number is reused: the new number is written over it
+      const over = chk.takesFrom?.acc ? `This tag had accession ${chk.takesFrom.acc}. ` : '';
+      setSt({ step: 'working', msg: `${over}Writing ${chk.accession} to the tag. Keep it still on the reader…` });
       const w = await writeTag(uid, chk.accession);
       const saved = await api.post(`/records/${it.key}/tag-written`, { tag: uid });
-      setDone((d) => ({ ...d, [it.key]: { tag: uid, type: w.type, model: w.model, replaced: saved.replaced } }));
+      setDone((d) => ({ ...d, [it.key]: { tag: uid, type: w.type, model: w.model, replaced: saved.replaced, takenFrom: saved.takenFrom || [] } }));
       setSt({ step: 'wait', msg: '' });
       onDone?.();
     } catch (e) {
@@ -62,12 +64,16 @@ export default function TagWriter({ items, heading = 'Write accession to tag', o
     run(uid);
   }, [uid, allDone]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  // All written: close by itself after a moment
+  // All written: stays open long enough to read the result, then closes by itself (Done closes it at once)
+  const CLOSE_AFTER = items.length > 1 ? 8 : 6; // seconds
+  const [closeIn, setCloseIn] = useState(null);
   useEffect(() => {
-    if (!allDone) return undefined;
-    const t = setTimeout(onClose, items.length > 1 ? 2500 : 1800);
-    return () => clearTimeout(t);
+    if (!allDone) { setCloseIn(null); return undefined; }
+    setCloseIn(CLOSE_AFTER);
+    const t = setInterval(() => setCloseIn((s) => (s > 1 ? s - 1 : 0)), 1000);
+    return () => clearInterval(t);
   }, [allDone]); // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => { if (closeIn === 0) onClose(); }, [closeIn]); // eslint-disable-line react-hooks/exhaustive-deps
 
   useEffect(() => {
     const onKey = (e) => { if (e.key === 'Escape' && !busy.current) onClose(); };
@@ -98,6 +104,7 @@ export default function TagWriter({ items, heading = 'Write accession to tag', o
           <div role="status">
             {allDone
               ? <><b>{items.length > 1 ? `All ${items.length} tags written and checked.` : `Accession ${one.acc} written to tag ${spaced(d1.tag)} and checked.`}</b>
+                {d1?.takenFrom?.length > 0 && <div className="small">The tag had accession {d1.takenFrom.join(', ')}. It is overwritten, and that record no longer has this tag.</div>}
                 {d1?.replaced && <div className="small">This tag replaces the book's old tag {spaced(d1.replaced)}.</div>}
                 {d1 && TYPE_TEXT[d1.type] && <div className="small muted">{TYPE_TEXT[d1.type]} tag{d1.model ? ` · ${d1.model} data model` : ' · plain text'}</div>}</>
               : noReader ? <b>{noReader}</b>
@@ -117,7 +124,7 @@ export default function TagWriter({ items, heading = 'Write accession to tag', o
                   <td className="muted">Copy {it.copy}</td>
                   <td className="mono bold">{it.acc}</td>
                   <td className="mono muted">{spaced(done[it.key]?.tag || it.expect) || 'any new tag'}</td>
-                  <td className="r">{done[it.key] ? <span className="green bold">✓ Written</span> : <span className="muted">Waiting</span>}</td>
+                  <td className="r">{done[it.key] ? <span className="green bold" title={done[it.key].takenFrom?.length ? `Overwrote ${done[it.key].takenFrom.join(', ')}` : undefined}>✓ Written{done[it.key].takenFrom?.length ? ` (was ${done[it.key].takenFrom.join(', ')})` : ''}</span> : <span className="muted">Waiting</span>}</td>
                 </tr>
               ))}
             </tbody>
@@ -127,7 +134,7 @@ export default function TagWriter({ items, heading = 'Write accession to tag', o
         <div className="row" style={{ justifyContent: 'flex-end', gap: 8, marginTop: 14 }}>
           {st.step === 'error' && uid && !allDone && <button className="btn" onClick={() => { tried.current = null; run(uid); }}>Try again</button>}
           <button className={`btn ${allDone ? 'btn-primary' : ''}`} onClick={onClose} disabled={st.step === 'working'}>
-            {allDone ? 'Done' : items.length > 1 && Object.keys(done).length ? 'Finish later' : 'Skip'}
+            {allDone ? `Done${closeIn ? ` (closes in ${closeIn} s)` : ''}` : items.length > 1 && Object.keys(done).length ? 'Finish later' : 'Skip'}
           </button>
         </div>
         {!allDone && items.some((it) => it.expect) && <div className="tiny muted" style={{ marginTop: 6 }}>Skipped tags can be written later from My records → Tag.</div>}

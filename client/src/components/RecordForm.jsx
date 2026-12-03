@@ -134,6 +134,8 @@ export function RecordFields({ config, values, onChange, status = {}, showErrors
               ref: inputRefs[fd.key],
               onChange: (e) => onChange?.(fd.key, e.target.value),
               onBlur: () => onBlur?.(fd.key),
+              // ISBN: no browser drop-down of ISBNs typed before (each book has its own; it is scanned or typed fresh)
+              ...(fd.key === 'isbn' ? { autoComplete: 'off', spellCheck: false } : {}),
               // Enter moves to the next field (Shift+Enter goes back). Ctrl+Enter is left to the page, which saves.
               // In long text, Enter makes a new line. Nothing happens while an input method (e.g. Tamil keyboard) is composing.
               onKeyDown: (e) => {

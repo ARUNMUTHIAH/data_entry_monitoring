@@ -30,7 +30,7 @@ export default function LiveFloor() {
             <div className="grid g3">
               {data.cards.map((c) => <OpCard key={c.id} c={c} />)}
             </div>
-            <div className="note-box" style={{ marginTop: 12 }}>Auto break means logged in with no keyboard or mouse use for {data.idleMinutes} minutes; it is counted as break, not working time, and ends at the next key press. Breaks are started by the operator with Take a break. Both limits are set in Settings. Reader online / offline is the RFID reader on each operator's PC, reported by the operator screen every 30 seconds.</div>
+            <div className="note-box" style={{ marginTop: 12 }}>Breaks are started by the operator with Take a break and ended with End break. The break allowance is set in Settings. Reader online / offline is the RFID reader on each operator's PC, reported by the operator screen every 30 seconds.</div>
           </div>
           <Card title="Saves as they happen" right={<Pill tone="green">Live</Pill>}>
             {data.feed.length === 0 && <div className="empty-note">No records saved today yet.</div>}

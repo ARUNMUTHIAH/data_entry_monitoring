@@ -20,7 +20,7 @@ import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { encodeItemId, decodeItemId, TAGGING_WRITE_BYTES } from './sdk/itemId.mjs';
 
-const VERSION = '1.3.0';
+const VERSION = '1.3.1';
 const COUNTRY = process.env.ITEM_COUNTRY_CODE || 'IN';
 const LIBRARY = process.env.ITEM_LIBRARY_CODE || '2CQR';
 const PORT = Number(process.env.READER_AGENT_PORT || 47800);
@@ -183,9 +183,11 @@ function readBody(req) {
 // ---- which pages may use the agent ----
 // Only this PC can reach the agent (127.0.0.1), but any web page open in its browser could call it. So only the
 // 2CQR page may: by default one served from this PC or the local network (localhost, 10.x, 172.16-31.x, 192.168.x,
-// or a one-word intranet name). A 2CQR server with a domain name must be listed in READER_AGENT_ORIGINS, e.g.
+// or a one-word intranet name), and the live 2CQR site below. Another 2CQR server with a domain name must be listed
+// in READER_AGENT_ORIGINS, e.g.
 //   READER_AGENT_ORIGINS=https://2cqr.library.example
-const EXTRA_ORIGINS = new Set(String(process.env.READER_AGENT_ORIGINS || '').split(',').map((s) => s.trim().replace(/\/$/, '')).filter(Boolean));
+const DEFAULT_ORIGINS = ['https://dataentry.2cqr.in'];
+const EXTRA_ORIGINS = new Set([...DEFAULT_ORIGINS, ...String(process.env.READER_AGENT_ORIGINS || '').split(',')].map((s) => s.trim().replace(/\/$/, '')).filter(Boolean));
 const LOCAL_HOST = /^(localhost|127(\.\d{1,3}){3}|\[::1\]|10(\.\d{1,3}){3}|192\.168(\.\d{1,3}){2}|172\.(1[6-9]|2\d|3[01])(\.\d{1,3}){2}|[a-z0-9-]+)$/i;
 function originAllowed(origin) {
   if (!origin) return true; // not a web page (another program on this PC)

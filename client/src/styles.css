@@ -78,6 +78,14 @@ table { border-collapse: collapse; width: 100%; }
 .btn-sm { height: 26px; padding: 0 10px; font-size: 11.5px; border-radius: 6px; }
 .btn-block { width: 100%; }
 .btn-ghost { border-color: transparent; background: transparent; }
+/* My records: each action its own colour */
+.btn-tag { background: #2f6fde; border-color: #2f6fde; color: #fff; }               /* Tag: not written yet */
+.btn-tag:hover { background: #2559b5; border-color: #2559b5; }
+.btn-tag-done { background: var(--green-soft); border-color: var(--green); color: var(--green); font-weight: 600; } /* ✓ Tag: written */
+.btn-tag-done:hover { background: #cfeadb; }
+.btn-edit { background: #fff; border-color: #555; color: #222; }                     /* Edit */
+.btn-edit:hover { background: #f1f1f1; }
+.btn-continue { background: var(--amber-soft); border-color: var(--amber-line); color: var(--amber); font-weight: 600; } /* Continue a draft */
 .icon-btn { background: none; border: 0; padding: 4px; cursor: pointer; color: var(--ink-2); display: inline-flex; }
 
 /* ---------------- Pills / badges ---------------- */
@@ -539,8 +547,20 @@ kbd { display: inline-block; min-width: 16px; padding: 0 4px; border: 1px solid 
 /* notifications */
 .bell-dot { position: absolute; top: -2px; right: -4px; min-width: 15px; height: 15px; border-radius: 8px; background: var(--red); color: #fff; font-size: 9px; font-weight: 700; display: inline-flex; align-items: center; justify-content: center; padding: 0 3px; }
 .bell-menu { position: absolute; right: 0; top: 30px; width: 320px; max-height: 380px; overflow-y: auto; background: #fff; border: 1px solid var(--line); border-radius: 10px; box-shadow: 0 12px 30px rgba(0,0,0,.14); padding: 10px 12px; z-index: 40; }
-.bell-item { padding: 7px 0; border-top: 1px solid var(--line-2); line-height: 1.4; }
-.bell-item.unread .small { font-weight: 600; }
+.bell-backdrop { position: fixed; inset: 0; z-index: 39; }
+.bell-group { margin-top: 6px; }
+.bell-group-label { font-size: 10.5px; font-weight: 700; text-transform: uppercase; letter-spacing: .04em; color: var(--muted, #777); padding: 6px 0 2px; }
+.bell-item { display: block; width: 100%; text-align: left; background: none; border: 0; border-top: 1px solid var(--line-2); padding: 8px 6px; line-height: 1.4; font: inherit; color: inherit; border-radius: 6px; }
+.bell-item.link { cursor: pointer; }
+.bell-item.link:hover { background: var(--line-2); }
+.bell-item-head { display: flex; align-items: center; gap: 6px; }
+.bell-title { font-size: 12px; font-weight: 600; flex: 1; min-width: 0; }
+.bell-when { white-space: nowrap; }
+.bell-who { font-weight: 600; margin-top: 1px; padding-left: 12px; }
+.bell-text { color: var(--muted, #666); padding-left: 12px; overflow-wrap: anywhere; }
+.bell-item.unread { background: var(--amber-soft, #fff7e6); }
+.bell-empty { padding: 10px 0 4px; }
+.dot.blue { background: var(--blue, #2f6fde); }
 .empty-note { padding: 26px 10px; text-align: center; color: var(--muted); font-size: 12.5px; }
 .date-input { height: 28px; border: 1px solid #cfcfcf; border-radius: 6px; padding: 0 8px; font-size: 12px; font-family: inherit; background: #fff; }
 .load-error { border-left: 5px solid var(--red); background: #fff6f6; color: var(--ink); }
@@ -728,6 +748,14 @@ kbd { display: inline-block; min-width: 16px; padding: 0 4px; border: 1px solid 
 }
 
 /* break bar under the operator header */
+/* Break / lunch lock screen: covers the whole operator screen */
+.op-page { display: contents; }
+.break-lock { position: fixed; inset: 0; z-index: 900; display: flex; align-items: center; justify-content: center; padding: 16px; background: rgba(30, 24, 10, 0.55); backdrop-filter: blur(4px); }
+.break-lock-card { background: #fff; border-radius: 12px; box-shadow: 0 12px 40px rgba(0,0,0,.25); padding: 28px 32px; max-width: 420px; width: 100%; text-align: center; display: flex; flex-direction: column; align-items: center; gap: 10px; }
+.break-lock-card > svg { width: 36px; height: 36px; color: #b07400; }
+.break-lock-card h2 { margin: 0; font-size: 20px; }
+.break-lock-card p { margin: 0; font-size: 13.5px; }
+.break-lock-card .btn-primary { min-width: 160px; justify-content: center; margin-top: 6px; }
 .break-bar { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; background: #fff4dd; border-bottom: 1px solid #f0d28c; color: #6b4600; padding: 8px 18px; font-size: 12.5px; }
 
 /* tick box fields on the record form: same label row and box height as the other fields, so a row lines up */
@@ -983,3 +1011,34 @@ body { overflow-x: hidden; }
 @media (min-width: 1800px) {
   .page, .op-page { max-width: 1700px; margin-left: auto; margin-right: auto; }
 }
+
+/* Password field: show/hide, strength bar, rules checklist */
+.pw-wrap { position: relative; }
+.pw-wrap input { width: 100%; padding-right: 64px; }
+.pw-eye { position: absolute; right: 4px; top: 50%; transform: translateY(-50%); }
+.pw-meter { display: flex; align-items: center; gap: 8px; margin-top: 6px; }
+.pw-bar { flex: 1; height: 6px; background: #e6e6e6; border-radius: 3px; overflow: hidden; }
+.pw-bar span { display: block; height: 100%; transition: width .2s; }
+.pw-rules { list-style: none; margin: 6px 0 0; padding: 0; font-size: 12px; color: #777; display: grid; grid-template-columns: 1fr 1fr; gap: 2px 10px; }
+.pw-rules li.ok { color: var(--green); }
+
+/* ---- Responsive fixes ---- */
+/* card headers: a long note on the right (rates, legends) goes under the title instead of squeezing it */
+.card-head { flex-wrap: wrap; row-gap: 4px; }
+.card-head > :first-child { min-width: 0; }
+/* operator stat cards fill the row themselves (two per row on phones), so they are not stacked one per row */
+@media (max-width: 900px) {
+  .op-page .grid.stat-cards[style*="grid-template-columns"] { grid-template-columns: repeat(auto-fit, minmax(min(150px, 100%), 1fr)) !important; }
+}
+@media (max-width: 600px) {
+  /* RFID tags of several copies: "Copy 2 · …" on its own line above the box */
+  .rfid-slot { flex-wrap: wrap; row-gap: 4px; }
+  .fld .rfid-slot .rfid-copy { flex: 1 1 100%; min-width: 0; white-space: normal; }
+  .rfid-state { max-width: 100%; }
+  /* settings boxes with a set width fill the line when it is narrow */
+  .set-row .set-input[style*="width"] { flex: 1 1 120px; }
+}
+
+/* Breaks taken: one line per break with its times (admin Attendance, operator My attendance) */
+.break-times { margin-bottom: 12px; max-width: 560px; }
+.table-compact th, .table-compact td { padding: 5px 8px; font-size: 12.5px; }

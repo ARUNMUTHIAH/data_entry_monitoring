@@ -67,8 +67,7 @@ function AutoLogoutCard() {
         <button type="button" className={`sched-chip ${v !== '' && Number(v) === 0 ? 'on' : ''}`} onClick={() => setV('0')}>Never</button>
       </div>
       <div className="tiny muted" style={{ marginTop: 10, lineHeight: 1.5 }}>
-        For operators, the quiet time already counts as auto break (Targets: "Auto break after no activity for"). An auto logout does not end the shift:
-        logging in again the same day carries on.
+        An auto logout does not end an operator's shift: logging in again the same day carries on.
       </div>
       <div className="row" style={{ justifyContent: 'flex-end', marginTop: 12, gap: 6 }}>
         {dirty && <button className="btn btn-sm btn-ghost" disabled={busy} onClick={() => setV(String(data.idleLogoutHours))}>Undo</button>}
@@ -164,8 +163,7 @@ function BackupsCard() {
   return (
     <Card title="Backups" right={<Pill tone={data.settings.auto ? 'green' : 'amber'}>{data.settings.auto ? 'Automatic: on' : 'Automatic: off'}</Pill>}>
       <p className="small muted" style={{ lineHeight: 1.55, marginBottom: 12 }}>
-        A backup is a full copy of the database: every book record, image, operator, attendance and payment. Keep a recent copy
-        somewhere other than this server (download it to another computer or a drive). "Back up now" asks where to save the file.
+        A full copy of the database. Keep a recent copy off this server too.
       </p>
 
       {/* Back up now */}
@@ -181,11 +179,20 @@ function BackupsCard() {
         <button className="btn btn-primary" disabled={busy || running} onClick={backupNow}>{running ? <><span className="spinner" aria-hidden="true" /> Backing up…</> : 'Back up now'}</button>
       </div>
 
+      {/* Folder on the server */}
+      <div className="fb-group" style={{ marginTop: 14 }}>Backup folder</div>
+      <div className="fb-row" style={{ marginBottom: 10 }}>
+        <input id="backup-folder" className="set-input mono" style={{ width: '100%', textAlign: 'left' }}
+          placeholder={data.defaultFolder} value={s.folder || ''} onChange={(e) => setS({ ...s, folder: e.target.value })}
+          aria-label="Backup folder on the server" />
+        <div className="tiny muted" style={{ marginTop: 4 }}>Full path on the server, e.g. D:\Backups. Empty = default folder.</div>
+      </div>
+
       {/* Automatic */}
       <div className="fb-group" style={{ marginTop: 14 }}>Automatic backup</div>
       <div className="check-row" style={{ marginBottom: 10 }}>
         <Toggle on={!!s.auto} onChange={(on) => setS({ ...s, auto: on })} />
-        <div><div className="small bold">Make a backup automatically</div><div className="tiny muted" style={{ marginTop: 2 }}>Runs on the server, even when nobody is logged in. A time missed while the server was off is made when it starts again.</div></div>
+        <div><div className="small bold">Make a backup automatically</div><div className="tiny muted" style={{ marginTop: 2 }}>Runs on the server, even when nobody is logged in.</div></div>
       </div>
       {s.auto && (
         <div className="sb-auto">
@@ -210,7 +217,7 @@ function BackupsCard() {
         </div>
       )}
       {(keepErr || timeErr) && s.auto && <div className="fb-err">{timeErr || `Keep: ${keepErr}`}</div>}
-      <div className="tiny muted" style={{ marginTop: 6, lineHeight: 1.5 }}>Best at a time when nobody works (for example after the shift). Older automatic backups are removed by themselves; backups made with "Back up now" are kept until you delete them.</div>
+      <div className="tiny muted" style={{ marginTop: 6, lineHeight: 1.5 }}>Older automatic backups are removed by themselves.</div>
       <div className="row" style={{ justifyContent: 'flex-end', marginTop: 10, gap: 6 }}>
         {dirty && <button className="btn btn-sm btn-ghost" disabled={busy} onClick={() => setS(data.settings)}>Undo</button>}
         <button className="btn btn-sm btn-primary" disabled={!dirty || busy || (s.auto && !!(keepErr || timeErr))} onClick={saveSettings}>Save</button>

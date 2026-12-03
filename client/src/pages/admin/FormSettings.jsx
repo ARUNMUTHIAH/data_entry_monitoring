@@ -637,7 +637,7 @@ function AccessionNumbering({ a, onChange, err, bad }) {
       <div className="fb-group">Numbering</div>
       <Row label="How numbers are given" error={err('accession.mode')}>
         <div className="tiny muted" style={{ lineHeight: 1.45 }}>
-          Automatic. The system gives the next free number when the record is saved. Operators cannot type or change it, so no number is ever used twice.
+          Given automatically on save.
         </div>
       </Row>
       <div className="grid g2" style={{ gap: 8 }}>

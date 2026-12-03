@@ -11,7 +11,7 @@ INSERT INTO users (code, username, role, full_name, initials, title, status)
 VALUES ('AD-01', 'admin', 'admin', 'Administrator', 'AD', 'Admin', 'active');
 
 INSERT INTO shifts (id, project_id, name, start_time, end_time, late_after, lunch_start, lunch_end, break_minutes, idle_minutes)
-VALUES (1, 1, 'Day shift', '09:00', '17:30', '09:30', '13:00', '13:30', 15, 10);
+VALUES (1, 1, 'Day shift', '09:00', '17:30', '09:30', NULL, NULL, 15, 10);
 
 INSERT IGNORE INTO accession_counter (id, next_value, pad_length) VALUES (1, 1, 6);
 
@@ -26,9 +26,8 @@ INSERT IGNORE INTO quality_checks (check_key, label, description, kind, enabled,
 INSERT IGNORE INTO settings (project_id, setting_key, label, sub, value, value_type, sort_order) VALUES
   (1, 'daily',  'Daily target per operator', 'records',                       '100',   'number',  1),
   (1, 'rft',    'Right first time goal',     '%',                             '95',    'percent', 2),
-  (1, 'hourly', 'Target per hour',           'half in the lunch hour',        '15',    'number',  3),
-  (1, 'break',  'Break allowance',           'lunch + other breaks, minutes', '30+15', 'minutes', 4),
-  (1, 'idle',   'Auto break after no activity for', 'minutes without keyboard or mouse', '10', 'minutes', 5),
+  (1, 'hourly', 'Target per hour',           'books an hour',                 '15',    'number',  3),
+  (1, 'break',  'Break allowance',           'minutes, longest break before an alert', '45', 'minutes', 4),
   (1, 'full_day_hours', 'Full day (day rate) from', 'working hours', '6', 'number', 6),
   (1, 'half_day_hours', 'Half day (day rate) from', 'working hours', '3', 'number', 7);
 

@@ -31,7 +31,7 @@ export default function EndShiftModal({ data, onClose, onEnded }) {
           <Mini k="Logging out" v={d.logout} s={d.shiftEnds} />
           <Mini k="Time entering" v={d.entering} s={d.breaks} />
           <Mini k="Records saved" v={d.saved} s={`target ${d.target}`} />
-          <Mini k="Right first time" v={d.saved ? `${d.rft}%` : '—'} s={`goal ${d.goal}%`} red={d.saved > 0 && d.rft < d.goal} />
+          <Mini k="Error-free" v={d.saved ? `${d.rft}%` : '—'} s={`goal ${d.goal}%`} red={d.saved > 0 && d.rft < d.goal} />
           <Mini k="Earned today" v={d.earned} s={`${d.acceptedSoFar} accepted so far`} />
         </div>
         {d.stillBack > 0 && (

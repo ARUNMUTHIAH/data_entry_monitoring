@@ -121,10 +121,10 @@ export default function MyRecords() {
               <div className="stat-sub" style={{ marginTop: 8 }}>
                 {oneDay
                   ? (work.loginTime
-                    ? `Logged in ${work.loginTime}${work.lateToday ? ` (${hm(work.lateToday)} late)` : ''}${work.logoutTime ? ` · out ${work.logoutTime}` : ''} · break ${hm(work.breakMin)}${work.autoBreakMin ? ` · auto break ${hm(work.autoBreakMin)}` : ''}`
+                    ? `Logged in ${work.loginTime}${work.lateToday ? ` (${hm(work.lateToday)} late)` : ''}${work.logoutTime ? ` · out ${work.logoutTime}` : ''} · break ${hm(work.breakMin)}`
                     : 'Not logged in on this day')
                   : (work.days
-                    ? `${work.days} ${work.days === 1 ? 'day' : 'days'} worked · break ${work.breakText} · auto break ${work.autoBreakText}${work.lateDays ? ` · late on ${work.lateDays} ${work.lateDays === 1 ? 'day' : 'days'}` : ''}`
+                    ? `${work.days} ${work.days === 1 ? 'day' : 'days'} worked · break ${work.breakText}${work.lateDays ? ` · late on ${work.lateDays} ${work.lateDays === 1 ? 'day' : 'days'}` : ''}`
                     : 'No working days in these dates')}
               </div>
               <div className="stat-sub" style={{ marginTop: 6 }}>
@@ -185,18 +185,18 @@ export default function MyRecords() {
                 <td><Pill tone={r.result.tone}>{r.result.label}</Pill></td>
                 <td className="r">
                   {r.draft
-                    ? <Link className="btn btn-sm" to={`/operator/new-record?draft=${r.key}`}>Continue</Link>
+                    ? <Link className="btn btn-sm btn-continue" to={`/operator/new-record?draft=${r.key}`}>Continue</Link>
                     : (
                       <span className="row" style={{ gap: 6, justifyContent: 'flex-end' }}>
                         {tagWritingOn && r.acc && (
                           <button
                             type="button"
-                            className={`btn btn-sm ${r.tagWritten ? 'tag-done' : ''}`}
+                            className={`btn btn-sm ${r.tagWritten ? 'btn-tag-done' : 'btn-tag'}`}
                             onClick={() => setTagging(r)}
                             title={r.tagWritten ? `Accession written to tag ${r.rfid} at ${r.tagWritten}. Click to write it again.` : 'Write the accession number to an RFID tag'}
                           >{r.tagWritten ? '✓ Tag' : 'Tag'}</button>
                         )}
-                        <Link className="btn btn-sm" to={`/operator/records/${r.key}/edit`}>Edit</Link>
+                        <Link className="btn btn-sm btn-edit" to={`/operator/records/${r.key}/edit`}>Edit</Link>
                       </span>
                     )}
                 </td>
