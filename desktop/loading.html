@@ -1,0 +1,27 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>2CQR Data Entry Monitor</title>
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'">
+<style>
+  html, body { height: 100%; margin: 0; }
+  body { display: flex; align-items: center; justify-content: center; font-family: 'Segoe UI', Arial, sans-serif; background: #f6f6f6; color: #1b1b1b; }
+  .box { text-align: center; max-width: 520px; padding: 24px; }
+  .brand { font-size: 12px; font-weight: 700; letter-spacing: .06em; text-transform: uppercase; color: #b3001b; }
+  h1 { font-size: 20px; margin: 6px 0 14px; }
+  p { font-size: 14px; color: #555; line-height: 1.5; margin: 0; }
+  .spin { width: 28px; height: 28px; margin: 18px auto 0; border: 3px solid #ddd; border-top-color: #b3001b; border-radius: 50%; animation: r 0.9s linear infinite; }
+  @keyframes r { to { transform: rotate(360deg); } }
+</style>
+</head>
+<body>
+  <div class="box">
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" width="64" height="64" aria-hidden="true"><defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#F0313B"/><stop offset="1" stop-color="#B3122A"/></linearGradient></defs><path d="M16 1.5 28.6 8.75v14.5L16 30.5 3.4 23.25V8.75z" fill="url(#g)"/><g fill="none" stroke="#fff" stroke-width="2.2" stroke-linecap="round"><path d="M9.5 14.2a9.2 9.2 0 0 1 13 0"/><path d="M12 17a5.6 5.6 0 0 1 8 0"/></g><circle cx="16" cy="20.6" r="1.8" fill="#fff"/></svg>
+    <div class="brand">2CQR</div>
+    <h1>Data Entry Monitor</h1>
+    <p>Starting and connecting to the database…</p>
+    <div class="spin"></div>
+  </div>
+</body>
+</html>

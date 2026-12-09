@@ -1,12 +1,12 @@
 // Reports as files: Excel (.xlsx) and PDF. Both are made from report() in reports.js,
 // so the file always shows exactly what the Reports page shows.
-//   Excel: real numbers (hours as [h]:mm, money in ₹, % as percent), a total row, filters, and a "How to read" sheet
-//   PDF:   A4 (landscape when the table is wide), the header repeated on every page, totals, notes and page numbers
+//   Excel: real numbers (hours as [h]:mm, money in ₹, % as percent), a total row and filters
+//   PDF:   A4 (landscape when the table is wide), the header repeated on every page, totals and page numbers
 import path from 'node:path';
 import { createRequire } from 'node:module';
 import ExcelJS from 'exceljs';
 import PDFDocument from 'pdfkit';
-import { report } from './reports.js';
+import { reportForFile, withSno } from './reports.js';
 
 const require = createRequire(import.meta.url);
 const fontDir = path.join(path.dirname(require.resolve('@fontsource/noto-sans/package.json')), 'files');
@@ -43,8 +43,8 @@ export function shown(c, v) {
 }
 
 /* ===================================================================== Excel */
-export async function reportXlsx(kind, from, to, res) {
-  const r = await report(kind, from, to);
+export async function reportXlsx(kind, from, to, res, op) {
+  const r = await reportForFile(kind, from, to, op);
   const buf = await xlsxBuffer(r);
   res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
   res.setHeader('Content-Disposition', `attachment; filename="${fileName(r, 'xlsx')}"`);
@@ -52,7 +52,8 @@ export async function reportXlsx(kind, from, to, res) {
 }
 
 /** The Excel workbook of a report (from report()) as a Buffer. Also used for email attachments. */
-export async function xlsxBuffer(r) {
+export async function xlsxBuffer(r0) {
+  const r = withSno(r0);
   const wb = new ExcelJS.Workbook();
   wb.creator = 'Data Entry Monitor';
   wb.created = new Date();
@@ -110,19 +111,12 @@ export async function xlsxBuffer(r) {
     ws.getColumn(i + 1).width = Math.min(45, Math.max(9, Math.ceil(longest) + 3));
   });
 
-  const notes = wb.addWorksheet('How to read');
-  notes.getColumn(1).width = 110;
-  notes.addRow([r.title]).font = { bold: true, size: 13 };
-  notes.addRow([r.question]);
-  notes.addRow([]);
-  for (const x of r.notes || []) notes.addRow([`• ${x}`]).alignment = { wrapText: true };
-
   return Buffer.from(await wb.xlsx.writeBuffer());
 }
 
 /* ===================================================================== PDF */
-export async function reportPdf(kind, from, to, res) {
-  const r = await report(kind, from, to);
+export async function reportPdf(kind, from, to, res, op) {
+  const r = await reportForFile(kind, from, to, op);
   const buf = await pdfBuffer(r);
   res.setHeader('Content-Type', 'application/pdf');
   res.setHeader('Content-Disposition', `attachment; filename="${fileName(r, 'pdf')}"`);
@@ -141,7 +135,8 @@ export function pdfBuffer(r) {
   });
 }
 
-function drawPdf(r) {
+function drawPdf(r0) {
+  const r = withSno(r0);
   const cols = r.columns;
   const landscape = cols.length > 6;
   const doc = new PDFDocument({ size: 'A4', layout: landscape ? 'landscape' : 'portrait', margin: 36, bufferPages: true, info: { Title: `${r.title} · ${r.periodLabel}`, Author: r.project } });
@@ -225,14 +220,6 @@ function drawPdf(r) {
   if (r.rows.length) {
     doc.moveTo(left, y).lineTo(right, y).lineWidth(1).strokeColor('#222').stroke();
     line(r.total, true, '#f1f1f1');
-  }
-
-  // How to read
-  if (r.notes?.length) {
-    if (y + 40 > bottom) { doc.addPage(); y = doc.page.margins.top; }
-    doc.font('bold').fontSize(9.5).fillColor('#111').text('How to read this', left, y + 14, { width });
-    doc.font('regular').fontSize(8.5).fillColor('#444');
-    for (const x of r.notes) doc.text(`•  ${x}`, { width, paragraphGap: 2 });
   }
 
   // Page numbers

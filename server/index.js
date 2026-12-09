@@ -4,7 +4,7 @@ import path from 'node:path';
 import fs from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { runChecks } from './checks.js';
-import { getConfig, saveConfig, resetConfig, sanitizeConfig, initFormConfig, validateConfig } from './formConfig.js';
+import { getConfig, saveConfig, resetConfig, sanitizeConfig, initFormConfig, validateConfig, addFieldOption } from './formConfig.js';
 import { validateQuantity } from '../shared/formRules.js';
 import { lookupIsbn, isbnValid, toIsbn13, cleanIsbn } from './isbnLookup.js';
 import * as store from './db.js';
@@ -14,9 +14,11 @@ import { derivedNumbers } from '../shared/classification.js';
 import { loadRefData, enabledChecks } from './refdata.js';
 import { verifyLogin, createSession, sessionUser, endSession } from './auth.js';
 import { getProject, startShift, endShift, sweepAttendance, breakNow } from './shift.js';
-import { afterSave, planNewSave, writeNewSaveRows, logSaveEvent } from './workflow.js';
+import { afterSave, planNewSave, writeNewSaveRows, logSaveEvent, operatorRftOf } from './workflow.js';
 import { timeLabel, localDate } from './time.js';
-import { registerOperatorRoutes } from './operatorApi.js';
+import { registerOperatorRoutes, sentBackEditable } from './operatorApi.js';
+import { listMasters, saveMaster } from './masters.js';
+import { problemFields, spotCheckEditable } from '../shared/sendBack.js';
 import { registerAdminRoutes } from './adminApi.js';
 import { resolveCover, sendImage } from './bookImages.js';
 import { emailTick } from './emailReports.js';
@@ -24,6 +26,11 @@ import { loadAppSettings, appSetting, saveAppSetting, idleLogoutMinutes } from '
 import { backupOverview, runBackup, backupPath, deleteBackup, saveBackupSettings, backupTick } from './backup.js';
 import { securityHeaders, permissionsPolicy, noStore, corsOptions, csrfGuard, loginBlocked, loginFailed, loginSucceeded, errorHandler, serverErrorRef, parseQuery, textList } from './security.js';
 import { installSecureChannel, createTicket } from './secureChannel.js';
+import { registerDbSettingsRoutes, registerAdminDbSettingsRoutes, dbState } from './dbSettings.js';
+import { captureConsoleAndCrashes, requestLogger, initAppLog, appLogOffline, pruneAppLog, logInfo, logWarn, log, reqInfo } from './appLog.js';
+
+// System log (table app_logs): console errors / warnings and crashes go there too
+captureConsoleAndCrashes();
 
 const app = express();
 app.disable('x-powered-by');
@@ -36,16 +43,38 @@ app.use(permissionsPolicy);
 app.use('/api', cors(corsOptions), noStore, csrfGuard);
 // Every API request and answer is encrypted (server/secureChannel.js); plain API calls are refused
 installSecureChannel(app);
+// System log: every change, every refused or failed request and every slow one (after the channel: real address and status)
+app.use(requestLogger);
 // Request bodies are read and size-limited by the secure channel (8 MB for documents and photos, else 1 MB)
 
 const PORT = process.env.PORT || 4000;
 
 // Wraps async routes: a known problem (err.status) is shown to the user, anything else is logged
 const wrap = (fn) => (req, res, next) => Promise.resolve(fn(req, res, next)).catch((e) => {
-  if (e.status && e.status < 500) return res.status(e.status).json({ error: e.message });
+  if (e.status && e.status < 500) { res.locals.errorMessage = e.message; return res.status(e.status).json({ error: e.message }); }
   // Unexpected: logged with a reference; database / internal details are not sent to the browser
   const ref = serverErrorRef(e, req);
   res.status(500).json({ error: `Server error (ref ${ref}). Try again; if it keeps happening, tell the admin.` });
+});
+
+/* ---------------- Database settings (gear button on the login page) ---------------- */
+// Opens the database with the settings in process.env and loads what the app keeps in memory from it
+async function connectDb() {
+  const name = await store.initDb();
+  await initAppLog();
+  await initFormConfig();
+  await loadAppSettings();
+  await loadRefData();
+  dbState.connected = true;
+  dbState.error = '';
+  console.log(`MySQL connected: ${process.env.DB_HOST}/${name}`);
+  logInfo('system', `Database connected: ${process.env.DB_HOST}/${name}`);
+}
+registerDbSettingsRoutes(app, { wrap, reconnect: connectDb });
+// Without a database only the routes above answer
+app.use('/api', (_req, res, next) => {
+  if (dbState.connected) return next();
+  res.status(503).json({ error: 'The app cannot reach its database. An admin can fix the database settings with the gear button on the login page.' });
 });
 
 /* ---------------- Auth (users and sessions in MySQL) ---------------- */
@@ -65,11 +94,19 @@ app.post('/api/auth/login', wrap(async (req, res) => {
   let user;
   try { user = await verifyLogin(username, password); } catch (e) {
     if (e.code) throw e; // a database problem, not a wrong password
-    loginFailed(username, req.ip);
+    const locked = loginFailed(username, req.ip);
+    // Kept in the audit log (never the password typed), so the admin can see guessing
+    store.db().query('INSERT INTO audit_log SET ?', [{
+      user_code: null, action: locked ? 'login.locked' : 'login.fail', entity: 'login', entity_id: username.trim().toLowerCase().slice(0, 60),
+      new_value: JSON.stringify({ reason: e.message }), ip_address: String(req.ip || '').slice(0, 45),
+    }]).catch((err) => console.error('Audit:', err.message));
+    if (locked) console.warn(`Login locked for 15 minutes after repeated wrong passwords: "${username.trim().slice(0, 60)}" from ${req.ip}`);
+    logWarn('auth', `Login failed for "${username.trim().slice(0, 60)}": ${e.message}${locked ? ' (now locked for 15 minutes)' : ''}`, { ip: req.ip, method: 'POST', path: '/api/auth/login', status: 401 });
     return res.status(401).json({ error: e.message });
   }
   loginSucceeded(username);
   const token = await createSession(user, req);
+  logInfo('auth', `Logged in: ${user.name || user.id} (${user.role})`, { user: user.id, role: user.role, ip: req.ip, method: 'POST', path: '/api/auth/login', status: 200, details: { agent: String(req.headers['user-agent'] || '').slice(0, 200) } });
   // An operator's login starts the shift: login time, late minutes, and entering time
   if (user.role === 'operator') await startShift(user, await getProject());
   res.json({ token, user });
@@ -92,26 +129,54 @@ app.post('/api/files/ticket', requireRole('admin', 'operator'), createTicket);
 app.get('/api/auth/me', requireRole('admin', 'operator'), (req, res) => res.json({ user: req.user }));
 // Auto logout when idle (Settings > Security): the screen asks how long, and ends the login itself
 app.get('/api/session-policy', requireRole('admin', 'operator'), (_req, res) => res.json({ idleLogoutMinutes: idleLogoutMinutes() }));
-// Ended because nobody used the screen: only the login ends. An operator's shift is not ended here: logging in
-// again carries on the same day.
+// Ended because nobody used the screen: the login ends, and an operator's day is logged out at the last sign of
+// work (so the logout shows on Attendance). Logging in again carries on the same day.
 app.post('/api/auth/idle-logout', wrap(async (req, res) => {
+  if (req.user?.role === 'operator') {
+    await endShift(req.user.id, await getProject(), 'Logged out automatically: the screen was not used.', { atLastActivity: true, event: 'idle_logout' });
+  }
+  if (req.user) logInfo('auth', `Auto logout (screen not used): ${req.user.name || req.user.id}`, reqInfo(req));
   await endSession(req.token);
   res.json({ ok: true });
 }));
 app.post('/api/auth/logout', wrap(async (req, res) => {
   if (req.user?.role === 'operator') await endShift(req.user.id, await getProject());
+  if (req.user) logInfo('auth', `Logged out: ${req.user.name || req.user.id}`, reqInfo(req));
   await endSession(req.token);
   res.json({ ok: true });
 }));
 
+// Errors in the browser (page crashed, a script failed, the server could not be reached), for the system log.
+// Open to everyone (the login page too), at most 30 per minute from one address; only short text is kept.
+const clientLogHits = new Map();
+setInterval(() => clientLogHits.clear(), 60 * 1000).unref();
+app.post('/api/client-log', (req, res) => {
+  const n = (clientLogHits.get(req.ip) || 0) + 1;
+  clientLogHits.set(req.ip, n);
+  if (n > 30) return res.json({ ok: false });
+  const b = req.body || {};
+  const text = (v, max) => (typeof v === 'string' ? v.slice(0, max) : undefined);
+  const level = ['error', 'warn', 'info'].includes(b.level) ? b.level : 'error';
+  log({
+    ...reqInfo(req), level, category: 'client', path: text(b.page, 300) || null, method: null,
+    message: `Browser: ${text(b.message, 800) || 'error'}`,
+    details: { kind: text(b.kind, 40), source: text(b.source, 300), stack: text(b.stack, 4000), api: text(b.api, 300), status: Number.isInteger(b.status) ? b.status : undefined, agent: String(req.headers['user-agent'] || '').slice(0, 200) },
+  });
+  res.json({ ok: true });
+});
+
 // Role gates: admin screens for admins only, entry screens for operators only
 app.use('/api/admin', requireRole('admin'));
-app.use(['/api/operator', '/api/records', '/api/checks', '/api/isbn'], requireRole('operator'));
+app.use('/api/operator', requireRole('operator'));
+// Book entry: operators, and admins who enter books themselves (their records are saved under their own login)
+app.use(['/api/records', '/api/checks', '/api/isbn'], requireRole('operator', 'admin'));
 // An operator can only read and change their own data
 app.use('/api/operator/:id', (req, res, next) => (req.params.id === req.user.id ? next() : res.status(403).json({ error: 'Not your record.' })));
 
 registerOperatorRoutes(app, { wrap });
 registerAdminRoutes(app, { wrap, requireRole });
+// Settings > General > Database connection (admins only: after the /api/admin login check above)
+registerAdminDbSettingsRoutes(app, { wrap, reconnect: connectDb });
 
 /* ---------------- New book record: form settings, ISBN lookup, save, edit (stored in MySQL) ---------------- */
 const nowTime = (d = new Date()) => timeLabel(d);
@@ -131,7 +196,9 @@ function cleanFields(input = {}) {
   }
   // "Show only when … is ticked": not ticked means the field is not used, so it is saved empty
   for (const fd of config.fields) if (fd.showIf && out[fd.showIf] !== '1') out[fd.key] = '';
-  out.isbn = cleanIsbn(out.isbn);
+  // ISBN: spaces, hyphens and an "ISBN" in front are dropped. Letters are kept, so the checks can say the ISBN has
+  // letters (instead of dropping them and calling the field empty).
+  out.isbn = String(out.isbn || '').replace(/^\s*ISBN(?:-1[03])?:?/i, '').replace(/[\s\-‐-―]/g, '').toUpperCase();
   // Book number and call number: typed by the operator (when the admin chose that), or made by the system
   // from the author and the class number in the chosen scheme
   Object.assign(out, derivedNumbers(out, config));
@@ -163,8 +230,20 @@ app.get('/api/images/:id', requireRole('admin', 'operator'), wrap(async (req, re
 
 // tagWriting: this login may write accession numbers to RFID tags (given per operator in Settings > RFID reader)
 app.get('/api/form-config', requireRole('admin', 'operator'), wrap(async (req, res) => {
-  res.json({ ...getConfig(), tagWriting: req.user.role === 'operator' && await store.canWriteTags(req.user.id) });
+  res.json({ ...getConfig(), tagWriting: await tagWriting(req) });
 }));
+// New record form: an operator adds an option to a drop-down the admin opened for it (e.g. a new library)
+app.post('/api/form-config/options', requireRole('admin', 'operator'), wrap(async (req, res) => {
+  const key = String(req.body?.key || '').slice(0, 40);
+  const r = await addFieldOption(key, req.body?.value, req.user.name);
+  if (!r.existed) {
+    await store.db().query('INSERT INTO audit_log SET ?', [{ user_code: req.user.id, action: 'form.option.add', entity: 'form_field', entity_id: key, new_value: JSON.stringify({ option: r.option }) }]).catch(() => {});
+  }
+  res.json({ option: r.option, existed: r.existed, config: { ...r.config, tagWriting: await tagWriting(req) } });
+}));
+/* Masters: the lists behind the form's drop-downs (Library, Location, Shelf …) */
+app.get('/api/admin/masters', wrap(async (_req, res) => res.json(await listMasters())));
+app.put('/api/admin/masters/:key', wrap(async (req, res) => res.json(await saveMaster(String(req.params.key).slice(0, 40), req.body || {}, req.user))));
 app.put('/api/admin/form-config', wrap(async (req, res) => {
   // Check the settings exactly as the admin sent them, so nothing is silently changed
   const problems = validateConfig(req.body || {});
@@ -197,7 +276,7 @@ app.post('/api/admin/backups', wrap(async (req, res) => {
 app.put('/api/admin/backups/settings', wrap(async (req, res) => { await saveBackupSettings(req.body || {}, req.user); res.json(backupOverview()); }));
 app.get('/api/admin/backups/:name/download', wrap(async (req, res) => {
   const p = backupPath(req.params.name);
-  res.setHeader('Content-Type', 'application/gzip');
+  res.setHeader('Content-Type', p.endsWith('.gz') ? 'application/gzip' : 'application/sql; charset=utf-8');
   res.download(p, req.params.name);
 }));
 app.post('/api/admin/backups/:name/delete', wrap(async (req, res) => { await deleteBackup(req.params.name, req.user); res.json(backupOverview()); }));
@@ -225,7 +304,8 @@ app.get('/api/records/next-accession', wrap(async (_req, res) => {
 const rfidField = () => getConfig().fields.find((f) => f.auto === 'rfid');
 // Tag writing is given per operator login (only people with a reader). For them the tag is placed on the reader
 // right after saving (and linked then), so it is not needed to save.
-const tagWriting = (req) => store.canWriteTags(req.user.id);
+// May this login write accession numbers to RFID tags? Operators when the admin gave it; an admin always
+const tagWriting = async (req) => req.user.role === 'admin' || (req.user.role === 'operator' && store.canWriteTags(req.user.id));
 const NO_TAG_WRITING = 'Writing tags is not given to your login. The admin can give it in Settings > RFID reader.';
 const rfidRequired = (writer) => !!(rfidField()?.visible && rfidField().required) && !writer;
 const rfidErr = (res, msg, extra = {}) => res.status(400).json({ error: msg, errors: { rfid: msg }, ...extra });
@@ -313,12 +393,18 @@ app.post('/api/records/:key/tag-written', wrap(async (req, res) => {
   res.json({ ok: true, tag, accession: r.acc, replaced: r.rfid && r.rfid !== tag ? r.rfid : null, takenFrom: takenFrom.map((x) => x.acc).filter(Boolean) });
 }));
 
-app.get('/api/admin/accession', wrap(async (_req, res) => res.json({ settings: accFmt(), ...(await store.accessionStatus(accFmt())) })));
+// ?prefix=&suffix= : the highest number used with a prefix/suffix the admin is typing (each prefix is its own series)
+app.get('/api/admin/accession', wrap(async (req, res) => {
+  const q = req.query || {};
+  const fmt = q.prefix !== undefined || q.suffix !== undefined
+    ? { ...accFmt(), prefix: String(q.prefix ?? '').trim().slice(0, 20), suffix: String(q.suffix ?? '').trim().slice(0, 20) } : accFmt();
+  res.json({ settings: accFmt(), ...(await store.accessionStatus(fmt)) });
+}));
 app.put('/api/admin/accession/next', wrap(async (req, res) => {
   const n = Number(req.body?.next);
   if (!Number.isInteger(n) || n < 1 || n > 4294967295) return res.status(400).json({ error: 'The next number must be a whole number above 0.' });
   try {
-    await store.setNextAccession(n);
+    await store.setNextAccession(n, accFmt());
     res.json({ settings: accFmt(), ...(await store.accessionStatus(accFmt())) });
   } catch (e) {
     if (e.code === 'BAD_NEXT') return res.status(400).json({ error: e.message });
@@ -339,8 +425,10 @@ app.put('/api/admin/accession', wrap(async (req, res) => {
     const n = Number(b.next);
     if (!Number.isInteger(n) || n < 1 || n > 4294967295) return res.status(400).json({ error: 'The starting number must be a whole number above 0.' });
     const now = await store.accessionStatus(accFmt());
-    if (n !== now.next) {
-      try { await store.setNextAccession(n); } catch (e) {
+    const formatChanged = a.prefix !== accFmt().prefix || a.suffix !== accFmt().suffix;
+    // Checked against the series of the new prefix/suffix
+    if (n !== now.next || formatChanged) {
+      try { await store.setNextAccession(n, { ...accFmt(), ...a }); } catch (e) {
         if (e.code === 'BAD_NEXT') return res.status(400).json({ error: e.message });
         throw e;
       }
@@ -386,6 +474,25 @@ app.post('/api/checks', wrap(async (req, res) => {
   res.json(await checkRecord(cleanFields(fields), { ignore: textList(ignore), selfKeys: textList(selfKeys, { max: 1000, len: 20 }) }));
 }));
 
+// A save the form refused (fields marked in red): kept for the Quality and review report, so mistakes that never
+// reach the reviewer (empty mandatory fields, wrong formats, ISBN check digit) are counted too.
+// body: { errors: { fieldKey: message } }
+app.post('/api/records/save-refused', wrap(async (req, res) => {
+  const errs = req.body?.errors && typeof req.body.errors === 'object' && !Array.isArray(req.body.errors) ? req.body.errors : {};
+  const config = getConfig();
+  const out = {};
+  for (const [k, m] of Object.entries(errs).slice(0, 60)) {
+    const fd = config.fields.find((f) => f.key === k);
+    if (!fd) continue;
+    const msg = String(m || '');
+    out[k] = /mandatory|must be ticked|Tap the|Read the RFID/i.test(msg) ? 'empty' : k === 'isbn' ? 'isbn' : 'format';
+  }
+  if (Object.keys(out).length) {
+    await store.db().query('INSERT INTO audit_log SET ?', [{ user_code: req.user.id, action: 'record.save_refused', entity: 'operator', entity_id: req.user.id, new_value: JSON.stringify(out) }]);
+  }
+  res.json({ ok: true });
+}));
+
 // My records (newest first), drafts first
 // ?from=YYYY-MM-DD&to=YYYY-MM-DD: only records saved (drafts: last changed) between these days, library time
 app.get('/api/records', wrap(async (req, res) => {
@@ -401,21 +508,15 @@ app.get('/api/records/:key', wrap(async (req, res) => {
   const r = await ownRecord(req, res);
   if (!r) return;
   const batch = r.batch ? await store.batchMembers(r.batch) : [{ key: r.key, acc: r.acc }];
-  res.json({ ...summary(r), fields: { ...r.fields, accession: r.draft ? '' : r.acc, rfid: r.rfid || '' }, batch, ignore: r.ignore || [], coverImageId: r.coverImageId || null });
+  // A record sent back: only the fields the reviewer questioned can be changed (null = all)
+  const editable = r.status === 'sent_back' ? await sentBackEditable(r.key) : null;
+  res.json({ ...summary(r), fields: { ...r.fields, accession: r.draft ? '' : r.acc, rfid: r.rfid || '' }, batch, ignore: r.ignore || [], coverImageId: r.coverImageId || null, editable });
 }));
 
 /**
  * Saves a new book. `quantity` copies are saved, each with the next accession number
  * (quantity 4 from 073453 saves 073453, 073454, 073455, 073456). A draft takes no accession number.
  */
-/** Refuses work while the operator is on a break. Returns true when refused. */
-async function refuseOnBreak(req, res) {
-  const kind = await breakNow(req.user.id);
-  if (!kind) return false;
-  res.status(409).json({ error: 'You are on a break. End the break to save records.', code: 'ON_BREAK' });
-  return true;
-}
-
 app.post('/api/records', wrap(async (req, res) => {
   const config = getConfig();
   const { fields: input = {}, quantity: qIn = 1, draft = false, draftId: draftIn = null, ignore: ignoreIn, accessionMode = 'next', accession = '', cover, rfids = [] } = req.body || {};
@@ -430,7 +531,6 @@ app.post('/api/records', wrap(async (req, res) => {
   const quantity = qField?.visible ? Math.min(config.maxQuantity, Math.max(1, Math.round(Number(qIn) || 1))) : 1;
   const fields = cleanFields(input);
 
-  if (!draft && (await refuseOnBreak(req, res))) return;
   if (draft) {
     const img = await resolveCover(cover, { isbn13: i13Of(fields.isbn), by: req.user.id });
     const d = await store.saveDraft({ draftId, operatorId: req.user.id, fields, copies: quantity, ignore, coverImageId: img ? img.id : undefined });
@@ -439,21 +539,27 @@ app.post('/api/records', wrap(async (req, res) => {
 
   const ap = accessionPlan({ mode: accessionMode, value: accession, quantity });
   if (ap.error) return accErr(res, ap.error);
-  const rt = readTags(rfids, quantity, await tagWriting(req));
+  // Each trip to the database costs time (much more when it is on another server), so the look-ups that do not
+  // depend on each other run at the same time: on a break?, may write tags?, the checks (duplicates) and the
+  // operator's right-first-time share (for the spot check)
+  const [onBreak, writer, result, rft] = await Promise.all([
+    breakNow(req.user.id), tagWriting(req), checkRecord(fields, { ignore }), operatorRftOf(req.user.id),
+  ]);
+  if (onBreak) return res.status(409).json({ error: 'You are on a break. End the break to save records.', code: 'ON_BREAK' });
+  const rt = readTags(rfids, quantity, writer);
   if (rt.error) return rfidErr(res, rt.error);
-  // The database is far away (~0.2 s a round trip), so work that does not depend on each other runs at the same time:
-  // the checks (duplicates), whether the tags are on other books, and keeping the book image
+  if (result.blocked) return res.status(400).json({ error: 'Fill the mandatory fields and fix the format errors before saving.', errors: result.errors, result });
+  // Whether the tags are on other books, and keeping the book image, at the same time
   const coverP = resolveCover(cover, { isbn13: i13Of(fields.isbn), by: req.user.id });
   coverP.catch(() => {}); // handled below; avoids an unhandled rejection if an earlier step returns first
-  const [result, owners] = await Promise.all([checkRecord(fields, { ignore }), store.rfidOwners(rt.tags)]);
+  const owners = await store.rfidOwners(rt.tags);
   const dropCover = async () => { // not saved after all: an image kept for this save is not needed
     try { const img = await coverP; if (img?.id && cover?.kind !== 'image') await store.deleteImage(img.id); } catch { /* ignore */ }
   };
-  if (result.blocked) { dropCover(); return res.status(400).json({ error: 'Fill the mandatory fields and fix the format errors before saving.', errors: result.errors, result }); }
   if (owners.length) { dropCover(); return rfidTaken(res, owners); }
   const readAt = new Date();
   // Flags, review status and spot check are worked out now and written with the books, in one transaction
-  const [img, plan] = await Promise.all([coverP, planNewSave(result, fields, req.user.id, quantity)]);
+  const [img, plan] = await Promise.all([coverP, planNewSave(result, fields, req.user.id, quantity, rft)]);
   const coverId = img ? img.id : null;
 
   let saved;
@@ -487,9 +593,10 @@ app.post('/api/records', wrap(async (req, res) => {
  * Also used to resubmit a record that was sent back (opts.resubmit).
  */
 async function editRecord(req, res, opts = {}) {
-  if (await refuseOnBreak(req, res)) return;
-  const r = await ownRecord(req, res);
-  if (!r) return;
+  // At the same time (each is a trip to the database): on a break?, the record, may this login write tags?
+  const [onBreak, r, writer] = await Promise.all([breakNow(req.user.id), ownRecord(req, res), tagWriting(req)]);
+  if (!r) return; // ownRecord answered (not found / not yours)
+  if (onBreak) return res.status(409).json({ error: 'You are on a break. End the break to save records.', code: 'ON_BREAK' });
   if (r.draft) return res.status(400).json({ error: 'Open the draft in New record to finish it.' });
   if (['exported', 'loaded'].includes(r.status)) return res.status(400).json({ error: 'This record was exported to SOUL and is locked. Ask the admin if it must change.' });
   const { fields: input = {}, applyToBatch = false, ignore: ignoreIn, accessionMode = 'keep', accession = '', cover, rfid: rfidIn } = req.body || {};
@@ -498,7 +605,6 @@ async function editRecord(req, res, opts = {}) {
   const ignore = textList(ignoreIn);
   // The RFID tag of this copy: left as it is when not sent, '' removes it, a tag number replaces it
   let rfid;
-  const writer = await tagWriting(req);
   if (rfidIn !== undefined && rfidIn !== null) {
     rfid = cleanTag(rfidIn) || null;
     if (!rfid && rfidRequired(writer)) return rfidErr(res, 'Read the RFID tag before saving.');
@@ -522,6 +628,25 @@ async function editRecord(req, res, opts = {}) {
   const made = derivedNumbers({ ...r.fields, bookNumber: '', callNumber: '' }, getConfig());
   for (const k of ['bookNumber', 'callNumber']) if (!(k in input) && String(base[k] ?? '') === made[k]) base[k] = '';
   const fields = cleanFields({ ...base, ...input });
+  // Sent back by a reviewer: only the questioned fields may change, so nothing else is changed by mistake
+  if (r.status === 'sent_back') {
+    // No particular field questioned (e.g. a spot check): the fields the checks find a problem in when it was saved
+    const editable = (await sentBackEditable(r.key))
+      || spotCheckEditable(problemFields(await checkRecord(cleanFields({ ...r.fields }), { ignore: r.ignore || [], selfKeys: [r.key] })),
+        getConfig().fields.filter((f) => f.visible).map((f) => f.key));
+    if (editable) {
+      const before = cleanFields({ ...r.fields });
+      const labelOf = (k) => getConfig().fields.find((f) => f.key === k)?.label || k;
+      const locked = Object.keys(input).filter((k) => k !== 'accession' && k !== 'rfid' && !editable.includes(k) && String(fields[k] ?? '') !== String(before[k] ?? ''));
+      if (rfid !== undefined && (rfid || null) !== (r.rfid || null) && !editable.includes('rfid')) locked.push('rfid');
+      // A record without an accession may still be given the next number
+      if (ap.plan && (r.acc || ap.plan.kind !== 'next') && !editable.includes('accession')) locked.push('accession');
+      if (applyToBatch && keys.length > 1) return res.status(400).json({ error: 'A record sent back is corrected on its own copy only. Untick "apply to every copy".' });
+      if (locked.length) {
+        return res.status(400).json({ error: `Only the field the reviewer questioned can be changed (${editable.map(labelOf).join(', ')}). Undo the change to: ${locked.map(labelOf).join(', ')}.` });
+      }
+    }
+  }
   const result = await checkRecord(fields, { ignore, selfKeys: keys });
   if (result.blocked) return res.status(400).json({ error: 'Fill the mandatory fields and fix the format errors before saving.', errors: result.errors, result });
   try {
@@ -553,27 +678,39 @@ if (fs.existsSync(dist)) {
 app.use('/api', (_req, res) => res.status(404).json({ error: 'Not found.' }));
 app.use(errorHandler);
 
-// Connect to MySQL, create the tables if needed, load the settings and lists, then start
+// Connect to MySQL, create the tables if needed, load the settings and lists, then start.
+// If the database cannot be reached the app still starts, so the settings can be fixed from the login page.
 try {
-  const name = await store.initDb();
-  await initFormConfig();
-  await loadAppSettings();
-  await loadRefData();
-  console.log(`MySQL connected: ${process.env.DB_HOST}/${name}`);
+  await connectDb();
 } catch (e) {
-  console.error(`Could not start: ${e.code || e.message}. Check server/.env and the database.`);
-  process.exit(1);
+  dbState.connected = false;
+  dbState.error = e.code || e.message;
+  appLogOffline();
+  console.error(`Database not connected: ${e.code || e.message}. Check server/.env, or use the gear button on the login page.`);
 }
 // Every minute: working time from the shift start, and close days left open without a logout
-const sweep = () => sweepAttendance().catch((e) => console.error('Attendance sweep:', e.code || e.message));
+const sweep = () => dbState.connected && sweepAttendance().catch((e) => console.error('Attendance sweep:', e.code || e.message));
 sweep();
 setInterval(sweep, 60 * 1000);
 // Every minute: email the scheduled reports that are due (Settings > Email reports)
-const mailCheck = () => emailTick().catch((e) => console.error('Email reports:', e.code || e.message));
+const mailCheck = () => dbState.connected && emailTick().catch((e) => console.error('Email reports:', e.code || e.message));
 setTimeout(mailCheck, 15 * 1000);
 setInterval(mailCheck, 60 * 1000);
 // Every minute: the automatic database backup, when one is due (Settings > Backups)
-const backupCheck = () => backupTick().catch((e) => console.error('Backup:', e.code || e.message));
+const backupCheck = () => dbState.connected && backupTick().catch((e) => console.error('Backup:', e.code || e.message));
 setTimeout(backupCheck, 30 * 1000);
 setInterval(backupCheck, 60 * 1000);
-app.listen(PORT, () => console.log(`2CQR Data Entry Monitor API running on http://localhost:${PORT}`));
+// Once a day: system log entries older than the keep time are removed
+const logPrune = () => dbState.connected && pruneAppLog().catch((e) => console.error('System log clean-up:', e.code || e.message));
+setTimeout(logPrune, 60 * 1000);
+setInterval(logPrune, 24 * 3600 * 1000);
+// Once a day: login sessions that ended (expired or logged out) more than 30 days ago are removed
+const sessionPrune = () => dbState.connected && store.db().query(
+  'DELETE FROM user_sessions WHERE expires_at < UTC_TIMESTAMP() - INTERVAL 30 DAY OR revoked_at < UTC_TIMESTAMP() - INTERVAL 30 DAY',
+).catch((e) => console.error('Session clean-up:', e.code || e.message));
+setTimeout(sessionPrune, 90 * 1000);
+setInterval(sessionPrune, 24 * 3600 * 1000);
+app.listen(PORT, () => {
+  console.log(`2CQR Data Entry Monitor API running on http://localhost:${PORT}`);
+  logInfo('system', `Server started on port ${PORT} (Node ${process.version})`);
+});

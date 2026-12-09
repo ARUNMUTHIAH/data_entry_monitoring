@@ -91,10 +91,17 @@ export function useReaderStatus() {
   return s;
 }
 
+/** Why the agent cannot be reached, and what to do (shown wherever the reader is "not connected") */
+export const AGENT_MISSING = 'The card reader agent is not running on this PC. Set it up once: download the reader setup, unzip it and double-click "Install-Reader". '
+  + 'After that it starts by itself with Windows, and this page finds the reader as soon as it is plugged in. '
+  + 'If it is set up but still not found: allow this site to use devices on the local network (icon left of the web address, Site settings, "Local network access", Allow), then reload.';
+/** The one-time setup for a PC (made by "npm run pack-reader", served with the web app) */
+export const AGENT_SETUP_URL = '/reader-setup.zip';
+
 /** What to show for a status: { label, tone, title } */
 export function readerLabel(s) {
   if (s.agent === 'running' && s.online) return { label: 'Reader online', tone: 'green', title: s.reader || 'RFID reader connected' };
   if (s.agent === 'running') return { label: 'Reader offline', tone: 'red', title: 'No RFID reader is plugged in. Connect the reader to this PC.' };
-  if (s.agent === 'missing') return { label: 'Reader offline', tone: 'red', title: 'The RFID reader agent is not running on this PC. Start it with "npm run reader".' };
+  if (s.agent === 'missing') return { label: 'Reader offline', tone: 'red', title: AGENT_MISSING };
   return { label: 'Reader…', tone: 'gray', title: 'Looking for the RFID reader' };
 }

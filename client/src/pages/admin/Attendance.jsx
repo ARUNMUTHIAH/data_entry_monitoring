@@ -13,7 +13,7 @@ function HowCounted() {
     { cls: 'start', t: 'Login', s: 'after "late after" it is a late start. Time before the shift start is not counted' },
     { cls: 'e', t: 'Working', s: 'logged in and not on a break. Only this is working hours; after the shift end (or on a day off) it is overtime' },
     { cls: 'b', t: 'Break', s: 'from "Take a break" until "End break" (lunch too)' },
-    { cls: 'start', t: 'Logout', s: 'End shift. If they forget, the day closes at their last activity' },
+    { cls: 'start', t: 'Logout', s: 'End shift. Before the shift end it is "left early" (shown with the minutes). If they forget, the day closes at their last activity' },
   ];
   return (
     <div className="how-counted">
@@ -75,13 +75,14 @@ export default function Attendance() {
                 <tr>
                   <th>Operator</th><th>Now</th><th>Login</th><th>Logout</th>
                   <th className="r">Working</th><th className="r" title="Working time after the shift end, or on a day off">Overtime</th><th className="r">Break</th>
+                  <th className="r" title={`Working time with no keyboard or mouse use for ${data.people[0]?.idleAfterMin || 5} minutes or more (part of the working time)`}>Idle</th>
                   <th style={{ minWidth: 300 }}>
                     <div className="tl-axis">{TICKS.map((h, i) => <span key={h} style={{ left: `${pos(h)}%` }}>{i === 0 || h === 12 ? ampm(h) : ((h + 11) % 12) + 1}</span>)}</div>
                   </th>
                 </tr>
               </thead>
               <tbody>
-                {data.people.length === 0 && <tr><td colSpan={8} className="muted">No active operators. Add them under Operators.</td></tr>}
+                {data.people.length === 0 && <tr><td colSpan={9} className="muted">No active operators. Add them under Operators.</td></tr>}
                 {data.people.map((r) => (
                   <Fragment key={r.id}>
                     <tr className={`clickable ${open === r.id ? 'hl' : ''}`} onClick={() => setOpen(open === r.id ? null : r.id)}>
@@ -90,11 +91,14 @@ export default function Attendance() {
                       <td style={{ whiteSpace: 'nowrap' }}>{r.loginLate ? <span title={`${r.lateMin} min late`}><Pill tone="amber">{r.login}</Pill></span> : r.login}</td>
                       <td style={{ whiteSpace: 'nowrap' }} className={r.logout === 'still in' ? 'muted' : ''}>
                         {r.logoutEarly ? <span title="Left before the end of the shift"><Pill tone="amber">{r.logout}</Pill></span> : r.logout}
+                        {r.logoutEarly && <div className="tiny amber bold">{r.earlyText || 'left early'}</div>}
                         {r.autoClosed && <div className="tiny muted">no logout</div>}
+                        {r.sessions?.length > 1 && <div className="tiny amber bold">logged out {r.sessions.length - 1}× during the day</div>}
                       </td>
                       <td className="r bold">{r.work}</td>
                       <td className={`r ${r.overtimeSec >= 60 ? 'bold' : 'muted'}`}>{r.overtime}</td>
                       <td className="r">{r.breaks}{r.breakCount > 0 && <div className="tiny muted">{r.breakCount} {r.breakCount === 1 ? 'break' : 'breaks'}</div>}</td>
+                      <td className={`r ${r.idleSec >= 60 ? 'amber bold' : 'muted'}`}>{r.idle}</td>
                       <td>
                         <div className="tl-track att-track">
                           {r.segs.map(([a, b, t], i) => <div key={i} className={`tl-seg ${t}`} style={{ left: `${pos(a)}%`, width: `${Math.max(0.3, pos(b) - pos(a))}%` }} />)}
@@ -104,7 +108,15 @@ export default function Attendance() {
                     </tr>
                     {open === r.id && (
                       <tr className="att-detail">
-                        <td colSpan={8}>
+                        <td colSpan={9}>
+                          {r.sessions?.length > 0 && (
+                            <div className="att-sessions">
+                              <b className="small">Logins and logouts</b>
+                              {r.sessions.map((x, i) => (
+                                <div key={i} className="small"><span className="mono">{x.in}</span> → <span className="mono">{x.out}</span>{x.how && <span className="muted"> · {x.how}</span>}</div>
+                              ))}
+                            </div>
+                          )}
                           <BreakTimes list={r.breakTimes} />
                           {r.blocks.length === 0 ? <span className="muted small">{r.status.key === 'absent' ? 'Did not log in on this working day.' : 'No time recorded on this day.'}</span> : (
                             <div className="att-blocks">
@@ -115,8 +127,9 @@ export default function Attendance() {
                           )}
                           <div className="tiny muted" style={{ marginTop: 8 }}>
                             In office {r.inOffice} = working {r.work} + break {r.breaks}.
+                            {r.idleSec >= 60 ? ` Of the working time, ${r.idle} the screen was not used (no keyboard or mouse for ${r.idleAfterMin}+ min).` : ''}
                             {r.overtimeSec >= 60 ? ` Of the working time, ${r.overtime} is overtime.` : ''}
-                            {r.lateMin ? ` Started ${r.lateMin} min late.` : ''}{r.note ? ` Note: ${r.note}` : ''}
+                            {r.lateMin ? ` Started ${r.lateMin} min late.` : ''}{r.earlyMin ? ` Logged out at ${r.logout}, ${r.earlyText.replace(/^left /, '')} before the shift end.` : ''}{r.note ? ` Note: ${r.note}` : ''}
                           </div>
                         </td>
                       </tr>

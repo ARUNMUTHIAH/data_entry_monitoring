@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { readerLabel, readerStatus, useReaderStatus } from '../readerAgent.js';
+import { AGENT_SETUP_URL, readerLabel, readerStatus, useReaderStatus } from '../readerAgent.js';
 import { NavLink, Outlet, useLocation, useNavigate } from 'react-router-dom';
 import { api, clearSession, currentUser, logout, useApi, userId } from '../api.js';
 import { Logo, ToastProvider, useToast } from './ui.jsx';
@@ -137,9 +137,13 @@ function OperatorShell() {
             <NavLink to="new-record">New record</NavLink>
             <NavLink to="my-records">My records</NavLink>
             <NavLink to="my-attendance">My attendance</NavLink>
+            {/* Sent back by the reviewer: always here, with the number still to fix */}
+            <NavLink to="sent-back" title="Records the reviewer sent back for correction">Sent back{data?.sentBack > 0 && <span className="nav-count">{data.sentBack}</span>}</NavLink>
           </nav>
           <div className="tools">
-            {hasReader && <span className={`pill pill-${rl.tone} reader-pill`} title={rl.title}><i className={`dot ${rl.tone}`} /> {rl.label}</span>}
+            {hasReader && (reader.agent === 'missing'
+              ? <a className={`pill pill-${rl.tone} reader-pill`} href={AGENT_SETUP_URL} download title={`${rl.title} Click to download the reader setup.`}><i className={`dot ${rl.tone}`} /> {rl.label} · Set up</a>
+              : <span className={`pill pill-${rl.tone} reader-pill`} title={rl.title}><i className={`dot ${rl.tone}`} /> {rl.label}</span>)}
             <div className="shift-info">{data?.loginTime ? `On shift since ${data.loginTime}` : 'Starting your shift…'}<br /><b>{onBreak ? `On break · ${breakMin} min` : startsAt ? `Shift starts ${startsAt}` : data ? `${data.timeEntering} working` : ''}</b></div>
             <button className={`btn ${onBreak ? 'btn-primary' : ''}`} onClick={() => setBreak(!onBreak)} disabled={busy || !data || (!onBreak && !!startsAt)}
               title={onBreak ? 'End break and carry on working' : startsAt ? `Working time starts at ${startsAt}` : 'Take a break (working time pauses)'}>
@@ -150,7 +154,7 @@ function OperatorShell() {
             <b className="op-name" style={{ fontSize: 12.5 }}>{me?.name}</b>
           </div>
         </header>
-        {/* No tab for sent-back records: this notice shows only when a reviewer sent something back */}
+        {/* The notice shows when a reviewer sent something back (the Sent back tab is always there too) */}
         {data?.sentBack > 0 && !onSentBack && (
           <div className="sent-back-bar" role="status">
             <b>{data.sentBack} record{data.sentBack > 1 ? 's were' : ' was'} sent back by the reviewer.</b> Fix {data.sentBack > 1 ? 'them' : 'it'} first: {data.sentBack > 1 ? 'they do' : 'it does'} not count for payment until accepted.

@@ -2,7 +2,7 @@ import { Link } from 'react-router-dom';
 import { useApi, fmtUS } from '../../api.js';
 import { Topbar } from '../../components/AdminLayout.jsx';
 import { BarRow, Card, Loading, Pill, Stat } from '../../components/ui.jsx';
-import { readerLabel, useReaderStatus } from '../../readerAgent.js';
+import { AGENT_MISSING, AGENT_SETUP_URL, readerLabel, useReaderStatus } from '../../readerAgent.js';
 
 const pctOf = (a, b) => (b ? ((a / b) * 100).toFixed(1) : '0.0');
 
@@ -25,10 +25,19 @@ export default function Overview() {
       <div className="page">
         <ReaderBar reader={reader} team={team} />
         <div className="grid g5">
-          <Stat label="Books entered" value={fmtUS(p.entered)} sub={p.totalBooks ? `of ${fmtUS(p.totalBooks)} · ${pctOf(p.entered, p.totalBooks)}%` : 'set the total in Settings'} />
-          <Stat label="Accepted for payment" value={fmtUS(p.accepted)} sub={`${pctOf(p.accepted, p.entered)}% of entered`} />
-          <Stat label="Entered today" value={fmtUS(p.enteredToday)} sub={`daily need ${p.dailyNeed} · ${p.flaggedToday} flagged`} />
-          <Stat label="Waiting for your review" value={fmtUS(p.waitingReview)} tone="red" sub={`${p.sentBackToOperators} more sent back to operators`} />
+          {/* Every card opens the screen with its details */}
+          <Link to="/admin/reports?r=daily" className="stat-link" title="Open Reports: day by day">
+            <Stat label="Books entered" value={fmtUS(p.entered)} sub={p.totalBooks ? `of ${fmtUS(p.totalBooks)} · ${pctOf(p.entered, p.totalBooks)}%` : 'set the total in Settings'} />
+          </Link>
+          <Link to="/admin/export" className="stat-link" title="Open Export data: accepted records">
+            <Stat label="Accepted for payment" value={fmtUS(p.accepted)} sub={`${pctOf(p.accepted, p.entered)}% of entered`} />
+          </Link>
+          <Link to="/admin/hourly-output" className="stat-link" title="Open Hourly output for today">
+            <Stat label="Entered today" value={fmtUS(p.enteredToday)} sub={`daily need ${p.dailyNeed} · ${p.flaggedToday} flagged`} />
+          </Link>
+          <Link to="/admin/review-queue" className="stat-link" title="Open the Review queue">
+            <Stat label="Waiting for your review" value={fmtUS(p.waitingReview)} tone="red" sub={`${p.sentBackToOperators} more sent back to operators`} />
+          </Link>
           {pay && (
             <Link to="/admin/payment" className="stat-link" title="Open Contractor payment">
               <Stat
@@ -131,7 +140,7 @@ function ReaderBar({ reader, team }) {
   const here = readerLabel(reader);
   const on = team.filter((t) => t.reader?.state === 'online').length;
   const off = team.filter((t) => ['offline', 'no-agent'].includes(t.reader?.state)).length;
-  const hint = reader.agent === 'missing' ? 'Reader agent not running on this PC. Start it with npm run reader.'
+  const hint = reader.agent === 'missing' ? AGENT_MISSING
     : reader.agent === 'running' && !reader.online ? 'No card reader plugged in. Connect it to this PC.'
       : reader.online ? reader.reader : 'Looking for the card reader…';
   return (
@@ -140,6 +149,7 @@ function ReaderBar({ reader, team }) {
       <div className="grow">
         <div className="bold">Card reader on this PC: {here.tone === 'green' ? 'Connected' : here.tone === 'red' ? 'Not connected' : 'Checking…'}</div>
         <div className="tiny muted">{hint}</div>
+        {reader.agent === 'missing' && <a className="btn btn-sm" style={{ marginTop: 6 }} href={AGENT_SETUP_URL} download>Download reader setup (once per PC)</a>}
       </div>
       <div className="tiny" style={{ textAlign: 'right' }}>
         <div><b className="green">{on}</b> operator reader{on === 1 ? '' : 's'} online</div>

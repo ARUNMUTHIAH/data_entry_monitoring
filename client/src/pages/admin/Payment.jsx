@@ -21,10 +21,22 @@ export default function Payment() {
   return tab === 'rates' ? <StandardRates tabs={tabs} onDone={() => pick('pay')} /> : <PayAndApprove tabs={tabs} goRates={() => pick('rates')} />;
 }
 
+/** A rupee amount as typed: digits and at most 2 decimals (no minus sign, no "1e3"). Returns a message or null. */
+const MONEY = /^\d{1,9}(\.\d{1,2})?$/;
+const moneyProblem = (raw, { required = false } = {}) => {
+  const t = String(raw ?? '').trim();
+  if (!t) return required ? 'Enter an amount.' : null;
+  if (t.startsWith('-')) return 'Negative amounts are not allowed.';
+  if (/e/i.test(t)) return 'Type the amount in digits, for example 1000 (not 1e3).';
+  if (!/^[0-9.]+$/.test(t)) return 'Only digits and one decimal point, for example 0.50 or 600.';
+  if (!MONEY.test(t)) return 'At most 2 decimals, for example 0.50 or 600.';
+  return null;
+};
+
 const TYPE_TONE = { per_book: 'red', per_day: 'amber', per_hour: 'green', project: 'gray' };
 const STEPS = [
   { t: '1. Standard rates', s: 'set once: per book, day, hour, project' },
-  { t: '2. Each person', s: 'paid on their terms or their contractor\'s' },
+  { t: '2. Each person', s: 'own rate, else contractor\'s, else standard' },
   { t: '3. Earned', s: 'work up to the date × rate' },
   { t: '4. Due', s: 'earned minus already paid' },
   { t: '5. Approve', s: 'the due amount is recorded as paid', hl: true },
@@ -118,7 +130,7 @@ function PayAndApprove({ tabs, goRates }) {
                         <td>
                           <div className="bold">{r.name}</div>
                           <div className="tiny muted mono">{r.id}{r.disabled ? ' · login disabled' : ''}</div>
-                          {r.basis.referredBy && <div className="tiny muted">referred by {r.basis.referredBy}</div>}
+                          {r.basis.referredBy && <div className="tiny muted">referred by {(r.basis.referredByList?.length ? r.basis.referredByList : [r.basis.referredBy]).join(', ')}</div>}
                           {r.basis.workRole !== 'entry' && <div className="tiny amber">{r.workRole}</div>}
                         </td>
                         <td>
@@ -197,7 +209,9 @@ function ApproveModal({ a, upTo, upToLabel, onClose, onDone }) {
     e.preventDefault();
     setErr('');
     const amt = Number(amount);
-    if (a.single && !(amt > 0)) return setErr('Enter the amount to pay.');
+    const mp = a.single ? moneyProblem(amount, { required: true }) : null;
+    if (mp) return setErr(mp);
+    if (a.single && !(amt > 0)) return setErr('Enter the amount to pay (more than ₹0).');
     if (a.single && amt > total + 0.009) return setErr(`At most ${rupee(total)} is due.`);
     setBusy(true);
     try {
@@ -224,8 +238,10 @@ function ApproveModal({ a, upTo, upToLabel, onClose, onDone }) {
         {a.single && (
           <div className="fld" style={{ marginBottom: 10 }}>
             <label htmlFor="pay-amt"><span>Amount to pay now (₹)</span></label>
-            <input id="pay-amt" inputMode="decimal" value={amount} onChange={(e) => setAmount(e.target.value.replace(/[^0-9.]/g, ''))} />
-            <div className="msg help">{rupee(total)} is due. Enter less for a part payment; the rest stays due.</div>
+            <input id="pay-amt" inputMode="decimal" value={amount} onChange={(e) => { setAmount(e.target.value); setErr(''); }} aria-invalid={!!moneyProblem(amount)} />
+            {moneyProblem(amount) ? <div className="msg" style={{ color: 'var(--red)' }}>{moneyProblem(amount)}</div>
+              : Number(amount) > total + 0.009 ? <div className="msg" style={{ color: 'var(--red)' }}>At most {rupee(total)} is due.</div>
+                : <div className="msg help">{rupee(total)} is due. Enter less for a part payment; the rest stays due.</div>}
           </div>
         )}
         <div className="fld" style={{ marginBottom: 10 }}>
@@ -260,8 +276,10 @@ function StandardRates({ tabs, onDone }) {
   const title = <Topbar title="Contractor payment">{tabs}</Topbar>;
   if (!data) return <>{title}<Loading error={error} /></>;
 
+  const problems = Object.fromEntries(Object.entries(v).map(([k, x]) => [k, moneyProblem(x)]).filter(([, m]) => m));
   const save = async (e) => {
     e.preventDefault();
+    if (Object.keys(problems).length) { toast.error('Fix the rates marked in red. Nothing was saved.', { title: 'Not saved' }); return; }
     setBusy(true);
     try { setData(await api.put('/admin/payment/rates', v)); toast.success('Standard rates saved. Pay amounts use them now.'); } catch (x) { toast.error(x.message); } finally { setBusy(false); }
   };
@@ -282,9 +300,10 @@ function StandardRates({ tabs, onDone }) {
                     <td className="small muted">{r.help}</td>
                     <td>
                       <div className="row" style={{ gap: 6 }}>
-                        <input className="set-input" inputMode="decimal" style={{ width: 110 }} placeholder={EXAMPLE[r.key]} value={v[r.key] ?? ''} onChange={(e) => setV({ ...v, [r.key]: e.target.value.replace(/[^0-9.]/g, '') })} aria-label={`${r.label} rate`} />
+                        <input className="set-input" inputMode="decimal" style={{ width: 110, ...(problems[r.key] ? { borderColor: 'var(--red)' } : {}) }} placeholder={EXAMPLE[r.key]} value={v[r.key] ?? ''} onChange={(e) => setV({ ...v, [r.key]: e.target.value.trim() })} aria-label={`${r.label} rate`} aria-invalid={!!problems[r.key]} />
                         <span className="tiny muted">{r.key === 'project' ? 'in total' : `per ${r.unit}`}</span>
                       </div>
+                      {problems[r.key] && <div className="tiny" style={{ color: 'var(--red)', marginTop: 3 }}>{problems[r.key]}</div>}
                     </td>
                     <td className="r">{r.people}</td>
                   </tr>
@@ -295,7 +314,7 @@ function StandardRates({ tabs, onDone }) {
               <span className="tiny muted">Per book: 50 paise = 0.50. Leave a rate empty if you do not use it. A person or contractor with their own rate keeps it.</span>
               <span className="row" style={{ gap: 8 }}>
                 <button type="button" className="btn" onClick={onDone}>Back to pay</button>
-                <button className="btn btn-primary" disabled={busy}>{busy ? 'Saving…' : 'Save rates'}</button>
+                <button className="btn btn-primary" disabled={busy || Object.keys(problems).length > 0}>{busy ? 'Saving…' : 'Save rates'}</button>
               </span>
             </div>
           </form>
@@ -303,8 +322,8 @@ function StandardRates({ tabs, onDone }) {
         <Card title="Which rate a person is paid at">
           <ol className="small" style={{ margin: 0, paddingLeft: 18, lineHeight: 1.7 }}>
             <li>Their own rate, if one is entered on the operator (Operators → Edit → Payment basis and rate).</li>
-            <li>The standard rate for their payment basis, if the rate on the operator is left empty.</li>
-            <li>Their contractor's rate, if they have no payment basis of their own.</li>
+            <li>Else their contractor's rate, if they were referred by a contractor whose pay terms are set.</li>
+            <li>Else the standard rate for their payment basis (the rate on the operator left empty).</li>
           </ol>
         </Card>
       </div>

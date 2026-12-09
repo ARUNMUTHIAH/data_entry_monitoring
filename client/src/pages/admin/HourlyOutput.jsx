@@ -7,13 +7,17 @@ const toneFor = (met, total) => (met === total ? 'green' : met / total >= 2 / 3 
 
 export default function HourlyOutput() {
   const [date, setDate] = useState('');
-  const { data, error } = useApi(`/admin/hourly${date ? `?date=${date}` : ''}`);
+  const today = (() => { const d = new Date(); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`; })();
+  // A day that has not come yet is refused here (the box also stops at today)
+  const future = !!date && date > today;
+  const { data, error } = useApi(`/admin/hourly${date && !future ? `?date=${date}` : ''}`);
   const picker = (
     <div className="row small" style={{ marginLeft: 16, gap: 6 }}>
-      <input type="date" className="date-input" value={date || data?.days?.[0]?.date || ''} onChange={(e) => setDate(e.target.value)} />
+      <input type="date" className="date-input" max={today} value={date || data?.days?.[0]?.date || ''} onChange={(e) => setDate(e.target.value)} aria-invalid={future} />
       {date && <button className="btn btn-sm" onClick={() => setDate('')}>Today</button>}
     </div>
   );
+  if (future) return <><Topbar title="Hourly output">{picker}</Topbar><div className="page"><div className="card" role="alert" style={{ color: 'var(--red)' }}>That day has not come yet. Pick today or an earlier day.</div></div></>;
   if (!data) return <><Topbar title="Hourly output">{picker}</Topbar><Loading error={error} /></>;
 
   return (

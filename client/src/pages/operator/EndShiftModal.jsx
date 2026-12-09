@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { api, userId } from '../../api.js';
+import { api, userId, useApi } from '../../api.js';
 import { IconPower, IconUndo } from '../../components/Icons.jsx';
 
 export default function EndShiftModal({ data, onClose, onEnded }) {
@@ -7,6 +7,8 @@ export default function EndShiftModal({ data, onClose, onEnded }) {
   const [note, setNote] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
+  // Earned today on the operator's own pay terms (same sums as the admin's Contractor payment)
+  const { data: pay } = useApi(`/operator/${userId()}/earned-today`);
 
   const end = async () => {
     if (busy) return;
@@ -28,11 +30,11 @@ export default function EndShiftModal({ data, onClose, onEnded }) {
         <div className="small muted" style={{ marginTop: 4 }}>Your logout time is recorded as your end time. Here is your day.</div>
         <div className="grid g3" style={{ gap: 7, marginTop: 12 }}>
           <Mini k="Logged in" v={d.loggedIn} s={d.late} />
-          <Mini k="Logging out" v={d.logout} s={d.shiftEnds} />
+          <Mini k="Logging out" v={d.logout} s={d.leftEarlyBy ? `${d.shiftEnds} · ${d.leftEarlyBy} early` : d.shiftEnds} red={!!d.leftEarlyBy} />
           <Mini k="Time entering" v={d.entering} s={d.breaks} />
           <Mini k="Records saved" v={d.saved} s={`target ${d.target}`} />
           <Mini k="Error-free" v={d.saved ? `${d.rft}%` : '—'} s={`goal ${d.goal}%`} red={d.saved > 0 && d.rft < d.goal} />
-          <Mini k="Earned today" v={d.earned} s={`${d.acceptedSoFar} accepted so far`} />
+          <Mini k="Earned today" v={pay ? pay.earned : '…'} s={pay?.note || `${d.acceptedSoFar} accepted so far`} />
         </div>
         {d.stillBack > 0 && (
           <div className="row" style={{ alignItems: 'flex-start', background: 'var(--amber-soft)', borderRadius: 7, padding: '9px 11px', marginTop: 8, fontSize: 11.5, lineHeight: 1.45 }}>

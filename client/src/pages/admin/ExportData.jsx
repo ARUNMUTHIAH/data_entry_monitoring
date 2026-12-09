@@ -84,9 +84,13 @@ export default function ExportData() {
   const [format, setFormat] = useState('csv');
   // No operator ticked = everyone
   const qs = `from=${f.from}&to=${f.to}&scope=${f.scope}${f.operators.length ? `&operators=${encodeURIComponent(f.operators.join(','))}` : ''}`;
-  const { data, error } = useApi(`/admin/export?${qs}`);
   const set = (k) => (e) => setF({ ...f, [k]: e.target.value });
-  const bad = f.to < f.from;
+  // Wrong dates: say so, and do not show the records of the dates picked before
+  const dateProblem = !f.from || !f.to ? 'Pick both dates.'
+    : f.to < f.from ? 'The second date is before the first. Pick a "to" date on or after the "from" date.'
+      : f.to > today || f.from > today ? 'Dates in the future have no records. Pick today or earlier.' : null;
+  const bad = !!dateProblem;
+  const { data, error } = useApi(`/admin/export?${bad ? 'from=&to=' : qs}`);
 
   return (
     <>
@@ -97,16 +101,16 @@ export default function ExportData() {
             <Card title="1. Which records">
               <div className="small" style={{ marginBottom: 6 }}>Saved between</div>
               <div className="row" style={{ gap: 6, flexWrap: 'wrap' }}>
-                <input type="date" className="date-input" value={f.from} max={f.to} onChange={set('from')} />
+                <input type="date" className="date-input" value={f.from} max={f.to && f.to < today ? f.to : today} onChange={set('from')} aria-invalid={bad} />
                 <span className="muted small">and</span>
-                <input type="date" className="date-input" value={f.to} min={f.from} max={today} onChange={set('to')} />
+                <input type="date" className="date-input" value={f.to} min={f.from} max={today} onChange={set('to')} aria-invalid={bad} />
               </div>
               <div className="row" style={{ gap: 4, flexWrap: 'wrap', marginTop: 8 }}>
                 {presets(project?.project?.startDate).map(([label, a, b]) => (
                   <button key={label} className={`btn btn-sm ${f.from === a && f.to === b ? 'btn-primary' : ''}`} onClick={() => setF({ ...f, from: a, to: b })}>{label}</button>
                 ))}
               </div>
-              {bad && <div className="small" style={{ color: 'var(--red)', marginTop: 6 }}>The second date is before the first.</div>}
+              {bad && <div className="small" role="alert" style={{ color: 'var(--red)', marginTop: 6 }}>{dateProblem}</div>}
 
               <div className="small" style={{ margin: '14px 0 6px' }}>Include</div>
               {(data?.scopes || [{ key: 'accepted', label: 'Accepted records only' }, { key: 'all', label: 'All saved records' }]).map((s) => (
@@ -130,7 +134,7 @@ export default function ExportData() {
           </div>
 
           <Card title="3. Check and download">
-            {!data ? <Loading error={error} /> : (
+            {bad ? <div className="empty-note" role="alert" style={{ color: 'var(--red)' }}>{dateProblem} Nothing is shown until the dates are right.</div> : !data ? <Loading error={error} /> : (
               <>
                 <div className="export-summary">
                   <div>

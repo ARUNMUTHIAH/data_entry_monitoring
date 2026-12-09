@@ -1,16 +1,21 @@
 import { useEffect, useRef, useState } from 'react';
+import { Fragment, useEffect as useEffectSL } from 'react';
 import { api, download, pickSaveFile, saveToFile, useApi } from '../../api.js';
-import { Card, Loading, Pill, Toggle, useToast } from '../../components/ui.jsx';
+import { Card, DownloadLink, Loading, Pill, Toggle, useToast } from '../../components/ui.jsx';
+import { IconDownload } from '../../components/Icons.jsx';
+import { Pager } from '../operator/MyRecords.jsx';
 import { idleLabel } from '../../components/IdleLogout.jsx';
 
 /* Settings > Security & backups: auto logout when idle, and database backups (now and on a schedule) */
 export default function SecurityBackups() {
   return (
-    <div className="page">
-      <div className="grid sb-grid" style={{ alignItems: 'start' }}>
+    <div className="page settings-page">
+      <div className="grid sb-grid">
         <AutoLogoutCard />
         <BackupsCard />
       </div>
+      <AuditLogCard />
+      <SystemLogCard />
     </div>
   );
 }
@@ -67,7 +72,7 @@ function AutoLogoutCard() {
         <button type="button" className={`sched-chip ${v !== '' && Number(v) === 0 ? 'on' : ''}`} onClick={() => setV('0')}>Never</button>
       </div>
       <div className="tiny muted" style={{ marginTop: 10, lineHeight: 1.5 }}>
-        An auto logout does not end an operator's shift: logging in again the same day carries on.
+        An auto logout records an operator's logout at the last time the screen was used (shown on Attendance). Logging in again the same day carries on the same day.
       </div>
       <div className="row" style={{ justifyContent: 'flex-end', marginTop: 12, gap: 6 }}>
         {dirty && <button className="btn btn-sm btn-ghost" disabled={busy} onClick={() => setV(String(data.idleLogoutHours))}>Undo</button>}
@@ -79,6 +84,9 @@ function AutoLogoutCard() {
 
 /* ---------------- Backups ---------------- */
 const WEEKDAYS = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
+// Backups are MySQL dump files (.sql); older ones are compressed (.sql.gz)
+const SQL_FILE = { description: 'MySQL backup', ext: '.sql', mime: 'application/sql' };
+const fileType = (name) => (name.endsWith('.gz') ? undefined : SQL_FILE);
 const size = (b) => (b >= 1073741824 ? `${(b / 1073741824).toFixed(2)} GB` : b >= 1048576 ? `${(b / 1048576).toFixed(1)} MB` : `${Math.max(1, Math.round(b / 1024))} KB`);
 const when = (iso) => (iso ? new Date(iso).toLocaleString('en-IN', { timeZone: 'Asia/Kolkata', weekday: 'short', day: 'numeric', month: 'short', hour: 'numeric', minute: '2-digit' }) : '');
 const dayLabel = (d) => new Date(`${d}T00:00:00Z`).toLocaleDateString('en-IN', { timeZone: 'UTC', weekday: 'short', day: 'numeric', month: 'short', year: 'numeric' });
@@ -124,7 +132,7 @@ function BackupsCard() {
   // Asks first where to save the backup (folder and file name), then makes it and saves it there
   const backupNow = async () => {
     let target;
-    try { target = await pickSaveFile(`backup-${new Date().toISOString().slice(0, 10)}.sql.gz`); } catch (e) { toast.error(e.message, { title: 'Cannot save there' }); return; }
+    try { target = await pickSaveFile(`backup-${new Date().toISOString().slice(0, 10)}.sql`, SQL_FILE); } catch (e) { toast.error(e.message, { title: 'Cannot save there' }); return; }
     if (target === null) return; // cancelled: no backup
     saveTo.current = target || false;
     setBusy(true);
@@ -135,7 +143,7 @@ function BackupsCard() {
   const downloadFile = async (f) => {
     const url = `/api/admin/backups/${encodeURIComponent(f.name)}/download`;
     try {
-      const target = await pickSaveFile(f.name);
+      const target = await pickSaveFile(f.name, fileType(f.name));
       if (target === null) return;
       if (!target) { await download(url); return; }
       await saveToFile(target, url);
@@ -248,9 +256,243 @@ function BackupsCard() {
       <details className="tiny muted" style={{ marginTop: 10, lineHeight: 1.55 }}>
         <summary style={{ cursor: 'pointer' }}>How to restore a backup</summary>
         Restoring replaces everything in the database with the copy, so it is done by the person who manages the server, with the app stopped:
-        <code className="mono" style={{ display: 'block', margin: '6px 0', padding: '6px 8px', background: '#f6f6f8', borderRadius: 6, overflowX: 'auto', whiteSpace: 'nowrap' }}>gunzip -c backup-….sql.gz | mysql -h &lt;host&gt; -u &lt;user&gt; -p &lt;database&gt;</code>
+        <code className="mono" style={{ display: 'block', margin: '6px 0', padding: '6px 8px', background: '#f6f6f8', borderRadius: 6, overflowX: 'auto', whiteSpace: 'nowrap' }}>mysql -h &lt;host&gt; -u &lt;user&gt; -p &lt;database&gt; &lt; backup-….sql</code>
+        A backup can also be imported with MySQL Workbench (Server &gt; Data Import) or phpMyAdmin (Import). Older backups ending in .sql.gz are compressed: <span className="mono">gunzip -c backup-….sql.gz | mysql …</span><br />
         Backups are saved on the server in <span className="mono">{data.folder}</span>.
       </details>
     </Card>
+  );
+}
+
+/* ---------------- Audit log: every change an admin made, and what the system did by itself ---------------- */
+const GROUP_LABEL = {
+  operator: 'Operators', payment: 'Payment', contractor: 'Contractors', settings: 'Settings', project: 'Project',
+  shift: 'Shift times', check: 'Checks', list: 'Lists and spellings', tag_writing: 'RFID card', email: 'Email reports',
+  export: 'Exports', backup: 'Backups', form: 'Form options', record: 'Refused saves', deny: 'Access refused',
+};
+const ACTION_LABEL = {
+  'operator.add': 'Added an operator', 'operator.update': 'Changed an operator', 'payment.approve': 'Approved a payment',
+  'payment.cancel': 'Cancelled a payment', 'payment.rates': 'Changed pay rates', 'contractor.add': 'Added a contractor',
+  'contractor.update': 'Changed a contractor', 'settings.update': 'Changed settings', 'project.update': 'Changed the project',
+  'shift.update': 'Changed shift times', 'check.toggle': 'Turned a check on/off', 'list.add': 'Added to a list',
+  'list.delete': 'Removed from a list', 'tag_writing.toggle': 'Changed RFID card writing', 'email.settings': 'Changed email settings',
+  'email.schedule.add': 'Added an email schedule', 'email.schedule.update': 'Changed an email schedule',
+  'email.schedule.toggle': 'Turned an email schedule on/off', 'email.schedule.delete': 'Deleted an email schedule',
+  'export.download': 'Downloaded an export', 'export.images': 'Downloaded book images', 'backup.create': 'Made a backup',
+  'backup.delete': 'Deleted a backup', 'backup.settings': 'Changed backup settings', 'form.option.add': 'Added a form option',
+  'record.save_refused': 'A save was refused', deny: 'Access refused',
+};
+/** What kind of thing was changed (audit_log.entity) */
+const ENTITY_LABEL = {
+  user: 'Operator', operator: 'Operator', contractor: 'Contractor', pay_payments: 'Payment', pay_rates: 'Pay rates',
+  setting: 'Setting', project: 'Project', shift: 'Shift', quality_check: 'Check', email_schedule: 'Email schedule',
+  email_settings: 'Email settings', books: 'Book records', backup: 'Backup', form_field: 'Form field',
+  publisher: 'Publisher list', author: 'Author list', correction: 'Spelling list',
+};
+const ROLE_LABEL = { admin: 'Admin', operator: 'Operator', reviewer: 'Reviewer' };
+/** The area of the app a change belongs to, from its action (e.g. email.schedule.add -> Email reports) */
+const areaOf = (action) => GROUP_LABEL[String(action || '').split('.')[0]] || '—';
+const entityLabel = (e) => (e ? ENTITY_LABEL[e] || String(e).replace(/_/g, ' ').replace(/^./, (c) => c.toUpperCase()) : '');
+
+const short = (v) => {
+  if (v == null || v === '') return '—';
+  const t = typeof v === 'object' ? JSON.stringify(v) : String(v);
+  return t.length > 80 ? `${t.slice(0, 80)}…` : t;
+};
+const pairs = (o) => (o && typeof o === 'object' && !Array.isArray(o) ? Object.entries(o) : o == null ? [] : [['value', o]]);
+
+function AuditDetails({ row }) {
+  const oldP = pairs(row.old); const newP = pairs(row.new);
+  if (!oldP.length && !newP.length) return <span className="tiny muted">No details</span>;
+  const oldMap = Object.fromEntries(oldP);
+  return (
+    <ul className="audit-details">
+      {newP.map(([k, v]) => (
+        <li key={k}><span className="muted">{k}:</span> {k in oldMap && short(oldMap[k]) !== short(v) ? <><s className="muted">{short(oldMap[k])}</s> → </> : null}<b>{short(v)}</b></li>
+      ))}
+      {oldP.filter(([k]) => !newP.some(([n]) => n === k)).map(([k, v]) => (
+        <li key={`o-${k}`}><span className="muted">{k} (before):</span> {short(v)}</li>
+      ))}
+    </ul>
+  );
+}
+
+function AuditLogCard() {
+  const today = new Date(Date.now() - new Date().getTimezoneOffset() * 60000).toISOString().slice(0, 10);
+  const blank = { group: '', user: '', from: '', to: '' };
+  const [f, setF] = useState(blank);
+  const [page, setPage] = useState(1);
+  const [size, setSize] = useState(25);
+  const cardRef = useRef(null);
+  const set = (k) => (e) => { setF((x) => ({ ...x, [k]: e.target.value })); setPage(1); };
+  const dateErr = (f.from && f.from > today) || (f.to && f.to > today) ? 'Dates cannot be in the future.'
+    : f.from && f.to && f.to < f.from ? '"To" must be on or after "From".' : null;
+  // With a wrong date the dates are left out of the request (the error is shown instead of the table)
+  const sent = dateErr ? { ...f, from: '', to: '' } : f;
+  const qs = new URLSearchParams({ page: String(page), size: String(size), ...Object.fromEntries(Object.entries(sent).filter(([, v]) => v)) }).toString();
+  const { data, error, loading, reload } = useApi(`/admin/audit-log?${qs}`);
+  // A filter can leave fewer pages than the one shown: go to the last page there is
+  useEffectSL(() => { if (data && page > data.pages) setPage(data.pages); }, [data, page]);
+  const any = Object.values(f).some(Boolean);
+  return (
+    <div ref={cardRef} className="audit-wrap">
+      <Card title="Audit log" className="audit-card" right={data && !dateErr ? (
+        <span className="row" style={{ gap: 8 }}>
+          <span className="tiny muted">{data.total} change{data.total === 1 ? '' : 's'}</span>
+          <button className="btn btn-sm btn-ghost" onClick={reload} disabled={loading}>Refresh</button>
+        </span>
+      ) : null}>
+        <p className="small muted" style={{ lineHeight: 1.55, marginBottom: 10 }}>
+          Every change made in the admin screens (who, when and what changed), plus automatic backups and saves the system refused. Newest first.
+          Record edits and reviews are kept on each record's own history.
+        </p>
+        <div className="audit-filters">
+          <select className="set-input" value={f.group} onChange={set('group')} aria-label="Kind of change">
+            <option value="">All kinds of change</option>
+            {(data?.groups || Object.keys(GROUP_LABEL)).map((g) => <option key={g} value={g}>{GROUP_LABEL[g] || g}</option>)}
+          </select>
+          <select className="set-input" value={f.user} onChange={set('user')} aria-label="Done by">
+            <option value="">Everyone</option>
+            <option value="system">The system (automatic)</option>
+            {(data?.people || []).map((p) => <option key={p.id} value={p.id}>{p.name || p.id}</option>)}
+          </select>
+          <label className="small audit-date">From <input type="date" className={`set-input${dateErr ? ' bad' : ''}`} max={today} value={f.from} onChange={set('from')} /></label>
+          <label className="small audit-date">To <input type="date" className={`set-input${dateErr ? ' bad' : ''}`} max={today} value={f.to} onChange={set('to')} /></label>
+          {any && <button className="btn btn-sm btn-ghost" onClick={() => { setF(blank); setPage(1); }}>Clear</button>}
+        </div>
+        {dateErr ? <div className="small" role="alert" style={{ color: 'var(--red, #c0392b)' }}>{dateErr}</div>
+          : !data ? <Loading error={error} />
+          : error ? <div className="small" role="alert" style={{ color: 'var(--red, #c0392b)' }}>{error}</div>
+          : !data.rows.length ? <div className="tiny muted">Nothing matches these filters.</div> : (
+            <>
+              <div className="table-scroll" style={{ opacity: loading ? 0.6 : 1 }}>
+                <table className="table audit-table">
+                  <colgroup><col className="c-sno" /><col className="c-when" /><col className="c-who" /><col className="c-role" /><col className="c-area" /><col className="c-what" /><col className="c-item" /><col className="c-ip" /><col /></colgroup>
+                  <thead><tr><th className="r">S.No</th><th>When</th><th>Who</th><th>Role</th><th>Area</th><th>What</th><th>Item</th><th>IP address</th><th>Details</th></tr></thead>
+                  <tbody>
+                    {data.rows.map((r, i) => (
+                      <tr key={r.id}>
+                        <td className="r muted small">{(data.page - 1) * data.size + i + 1}</td>
+                        <td className="small">{dayLabel(r.date)}<div className="tiny muted">{r.time}</div></td>
+                        <td className="small">{r.by ? <>{r.by.name}<div className="tiny muted mono">{r.by.id}</div></> : <Pill tone="gray">System</Pill>}</td>
+                        <td className="small">{r.by ? ROLE_LABEL[r.by.role] || r.by.role || '—' : <span className="muted">Automatic</span>}</td>
+                        <td className="small">{areaOf(r.action)}</td>
+                        <td className="small">{ACTION_LABEL[r.action] || r.action}</td>
+                        <td className="small">{r.entity || r.entityId ? <>{entityLabel(r.entity) || '—'}{r.entityId && <div className="tiny muted mono" style={{ wordBreak: 'break-all' }}>{r.entityId}</div>}</> : <span className="muted">—</span>}</td>
+                        <td className="small mono">{r.ip || <span className="muted">—</span>}</td>
+                        <td className="tiny"><AuditDetails row={r} /></td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+              <Pager page={data.page} pages={data.pages} total={data.total} perPage={data.size} anchor={cardRef}
+                onPage={setPage} onPerPage={(n) => { setSize(n); setPage(1); }} />
+            </>
+          )}
+      </Card>
+    </div>
+  );
+}
+
+/* ---------------- System log: errors, refused requests, logins, browser errors and background jobs ---------------- */
+const LEVEL_TONE = { error: 'red', warn: 'amber', info: 'gray' };
+const LEVEL_LABEL = { error: 'Error', warn: 'Warning', info: 'Info' };
+const KIND_LABEL = {
+  request: 'Requests', error: 'Server errors', auth: 'Logins and logouts', client: 'Browser errors',
+  job: 'Background jobs', system: 'Server and database', console: 'Other server messages',
+};
+const logWhen = (iso) => new Date(iso).toLocaleString('en-IN', { timeZone: 'Asia/Kolkata', day: 'numeric', month: 'short', year: 'numeric', hour: 'numeric', minute: '2-digit', second: '2-digit' });
+
+function SystemLogCard() {
+  const today = new Date(Date.now() - new Date().getTimezoneOffset() * 60000).toISOString().slice(0, 10);
+  const blank = { level: '', category: '', user: '', from: '', to: '', q: '' };
+  const [f, setF] = useState(blank);
+  const [typed, setTyped] = useState(''); // search box: sent after a short pause
+  const [page, setPage] = useState(1);
+  const [size, setSize] = useState(50);
+  const [open, setOpen] = useState(null);
+  useEffectSL(() => { const t = setTimeout(() => { setF((x) => (x.q === typed.trim() ? x : { ...x, q: typed.trim() })); setPage(1); }, 400); return () => clearTimeout(t); }, [typed]);
+  const set = (k) => (e) => { setF((x) => ({ ...x, [k]: e.target.value })); setPage(1); };
+  const dateErr = (f.from && f.from > today) || (f.to && f.to > today) ? 'Dates cannot be in the future.'
+    : f.from && f.to && f.to < f.from ? '"To" must be on or after "From".' : null;
+  const sent = dateErr ? { ...f, from: '', to: '' } : f;
+  const filters = Object.fromEntries(Object.entries(sent).filter(([, v]) => v));
+  const qs = new URLSearchParams({ page: String(page), size: String(size), ...filters }).toString();
+  const csvQs = new URLSearchParams(filters).toString();
+  const { data, error, loading, reload } = useApi(`/admin/system-log?${qs}`);
+  const any = Object.values(f).some(Boolean) || typed;
+  const cardRef = useRef(null);
+  return (
+    <div ref={cardRef} className="audit-wrap">
+    <Card title="System log" className="audit-card" right={data ? (
+      <span className="row" style={{ gap: 8 }}>
+        {data.last24h.errors > 0 && <Pill tone="red">{data.last24h.errors} error{data.last24h.errors === 1 ? '' : 's'} in 24 h</Pill>}
+        {data.last24h.warnings > 0 && <Pill tone="amber">{data.last24h.warnings} warning{data.last24h.warnings === 1 ? '' : 's'} in 24 h</Pill>}
+        <button className="btn btn-sm btn-ghost" onClick={reload} disabled={loading}>Refresh</button>
+        <DownloadLink className="btn btn-sm" url={`/api/admin/system-log.csv${csvQs ? `?${csvQs}` : ''}`} disabled={!data.total || !!dateErr}
+          title={data.total ? 'Download the entries that match the filters (CSV for Excel)' : 'Nothing to download: no entries match'}><IconDownload size={13} /> CSV</DownloadLink>
+      </span>
+    ) : null}>
+      <p className="small muted" style={{ lineHeight: 1.55, marginBottom: 10 }}>
+        Everything needed to look into a problem: server errors (with the reference shown to the user), refused and slow requests,
+        every change, logins and wrong passwords, errors in the browser, and background jobs (backups, email reports). Kept for {data?.keepDays || 180} days.
+        Passwords and file contents are never logged.
+      </p>
+      <div className="audit-filters">
+        <input type="search" className="set-input" style={{ minWidth: 220 }} placeholder="Search message, address, reference, IP" value={typed} onChange={(e) => setTyped(e.target.value)} aria-label="Search the system log" maxLength={100} />
+        <select className="set-input" value={f.level} onChange={set('level')} aria-label="Level">
+          <option value="">All levels</option>
+          <option value="error">Errors</option>
+          <option value="warn">Warnings</option>
+          <option value="info">Info</option>
+        </select>
+        <select className="set-input" value={f.category} onChange={set('category')} aria-label="Kind">
+          <option value="">All kinds</option>
+          {(data?.categories || Object.keys(KIND_LABEL)).map((k) => <option key={k} value={k}>{KIND_LABEL[k] || k}</option>)}
+        </select>
+        <select className="set-input" value={f.user} onChange={set('user')} aria-label="User">
+          <option value="">Everyone</option>
+          {(data?.users || []).map((u) => <option key={u.id} value={u.id}>{u.name || u.id}</option>)}
+        </select>
+        <label className="small audit-date">From <input type="date" className={`set-input${dateErr ? ' bad' : ''}`} max={today} value={f.from} onChange={set('from')} /></label>
+        <label className="small audit-date">To <input type="date" className={`set-input${dateErr ? ' bad' : ''}`} max={today} value={f.to} onChange={set('to')} /></label>
+        {any && <button className="btn btn-sm btn-ghost" onClick={() => { setF(blank); setTyped(''); setPage(1); }}>Clear</button>}
+      </div>
+      {dateErr ? <div className="small" role="alert" style={{ color: 'var(--red, #c0392b)' }}>{dateErr}</div>
+        : !data ? <Loading error={error} />
+        : !data.rows.length ? <div className="tiny muted">{any ? 'Nothing matches these filters.' : 'No entries yet.'}</div> : (
+          <>
+            <div className="table-scroll" style={{ opacity: loading ? 0.6 : 1 }}>
+              <table className="table audit-table syslog-table">
+                <colgroup><col style={{ width: 56 }} /><col style={{ width: 150 }} /><col style={{ width: 90 }} /><col style={{ width: 130 }} /><col /><col style={{ width: 150 }} /><col style={{ width: 90 }} /></colgroup>
+                <thead><tr><th className="r">S.No</th><th>When</th><th>Level</th><th>Kind</th><th>Message</th><th>Who</th><th>Reference</th></tr></thead>
+                <tbody>
+                  {data.rows.map((r, i) => (
+                    <Fragment key={r.id}>
+                      <tr className={`clickable ${open === r.id ? 'hl' : ''}`} onClick={() => setOpen(open === r.id ? null : r.id)} title="Click for the details">
+                        <td className="r muted">{(data.page - 1) * data.size + i + 1}</td>
+                        <td className="small">{logWhen(r.at)}</td>
+                        <td><Pill tone={LEVEL_TONE[r.level]}>{LEVEL_LABEL[r.level] || r.level}</Pill></td>
+                        <td className="small">{KIND_LABEL[r.category] || r.category}</td>
+                        <td className="small">{r.message}{r.path && <div className="tiny muted mono">{r.method ? `${r.method} ` : ''}{r.path}{r.status ? ` → ${r.status}` : ''}{r.ms != null ? ` · ${r.ms} ms` : ''}</div>}</td>
+                        <td className="small">{r.user ? <>{r.user.name}<div className="tiny muted">{r.user.role || ''}{r.ip ? ` · ${r.ip}` : ''}</div></> : <span className="tiny muted">{r.ip || '—'}</span>}</td>
+                        <td className="small mono">{r.ref || '—'}</td>
+                      </tr>
+                      {open === r.id && (
+                        <tr className="att-detail"><td colSpan={7}>
+                          {r.details ? <pre className="syslog-details">{JSON.stringify(r.details, null, 2)}</pre> : <span className="tiny muted">No more details.</span>}
+                        </td></tr>
+                      )}
+                    </Fragment>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+            <Pager page={data.page} pages={data.pages} total={data.total} perPage={data.size} anchor={cardRef} onPage={setPage} onPerPage={(n) => { setSize(n); setPage(1); }} />
+          </>
+        )}
+    </Card>
+    </div>
   );
 }

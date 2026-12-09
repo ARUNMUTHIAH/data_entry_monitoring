@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { api, useApi } from '../../api.js';
 import { Topbar } from '../../components/AdminLayout.jsx';
 import { DownloadLink, Loading, Pill, SecureImg, noEnterSave, useToast } from '../../components/ui.jsx';
@@ -35,6 +35,8 @@ const kPhotoUrl = (c) => (c?.photo ? `/api/admin/contractors/${c.id}/photo?v=${c
 /** Round photo, or the initials when there is none. */
 function Avatar({ src, name, size = 34 }) {
   const [broken, setBroken] = useState(false);
+  // A new picture (e.g. one just chosen) is tried again even if the one before could not be shown
+  useEffect(() => { setBroken(false); }, [src]);
   const initials = String(name || '?').split(/\s+/).map((x) => x[0]).join('').slice(0, 2).toUpperCase();
   return src && !broken
     ? <SecureImg className="person-photo" src={src} alt={`Photo of ${name}`} style={{ width: size, height: size }} onError={() => setBroken(true)} />
@@ -47,14 +49,22 @@ function Avatar({ src, name, size = 34 }) {
  */
 function PhotoField({ current, name, value, onChange }) {
   const [err, setErr] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [picked, setPicked] = useState(''); // name of the file just chosen, shown so it is clear the photo was taken
   const pick = async (e) => {
     const f = e.target.files?.[0];
     e.target.value = '';
     if (!f) return;
-    if (!/^image\//.test(f.type)) { setErr('Choose a photo (JPG or PNG).'); return; }
-    try { onChange({ data: await shrinkPhoto(f, 600), type: 'image/jpeg' }); setErr(''); } catch (x) { setErr(x.message); }
+    // Some phones (camera apps, Google Photos) give the file no type: accept it when the name looks like a photo
+    if (f.type ? !/^image\//.test(f.type) : !/\.(jpe?g|png|webp|heic|heif|gif|bmp)$/i.test(f.name || '')) { setErr('Choose a photo (JPG or PNG).'); return; }
+    if (f.size > 20 * 1024 * 1024) { setErr('This photo is over 20 MB. Take a smaller one.'); return; }
+    setBusy(true); setErr('');
+    try { onChange({ data: await shrinkPhoto(f, 600), type: 'image/jpeg' }); setPicked(f.name || 'camera photo'); } catch (x) {
+      setErr(/heic|heif/i.test(f.type || f.name || '') ? 'This phone saved the photo as HEIC, which the browser cannot open. Set the camera to "Most compatible" (JPG), or choose a JPG.' : x.message);
+    } finally { setBusy(false); }
   };
   const shown = value && value !== 'remove' ? value.data : value === 'remove' ? null : current;
+  const isNew = !!(value && value !== 'remove');
   return (
     <div className="fld" style={{ marginBottom: 10 }}>
       <label><span>Photo <span className="muted">(optional)</span></span></label>
@@ -62,19 +72,15 @@ function PhotoField({ current, name, value, onChange }) {
         <Avatar src={shown} name={name} size={64} />
         <div className="row" style={{ gap: 6, flexWrap: 'wrap' }}>
           <label className="btn btn-sm" style={{ cursor: 'pointer' }}>
-            {shown ? 'Change photo' : 'Choose photo'}
-            <input type="file" accept="image/*" onChange={pick} style={{ display: 'none' }} />
+            {busy ? 'Preparing…' : shown ? 'Change photo' : 'Choose photo'}
+            <input type="file" accept="image/*" onChange={pick} style={{ display: 'none' }} disabled={busy} />
           </label>
-          <label className="btn btn-sm" style={{ cursor: 'pointer' }} title="Opens the camera on a phone or tablet">
-            Take photo
-            <input type="file" accept="image/*" capture="user" onChange={pick} style={{ display: 'none' }} />
-          </label>
-          {value && <button type="button" className="btn btn-sm btn-ghost" onClick={() => onChange(null)}>Undo</button>}
+          {value && <button type="button" className="btn btn-sm btn-ghost" onClick={() => { onChange(null); setPicked(''); }}>Undo</button>}
           {!value && current && <button type="button" className="btn btn-sm btn-ghost" onClick={() => onChange('remove')}>Remove</button>}
         </div>
       </div>
       {err ? <div className="msg" style={{ color: 'var(--red)' }}>{err}</div>
-        : <div className="msg help">{value === 'remove' ? 'The photo will be removed when you save.' : value ? 'New photo, saved when you save.' : 'A face photo helps to recognise the person.'}</div>}
+        : <div className="msg help">{value === 'remove' ? 'The photo will be removed when you save.' : isNew ? <><b className="green">✓ Photo selected</b>{picked ? ` (${picked})` : ''}. It is saved when you save.</> : 'A face photo helps to recognise the person.'}</div>}
     </div>
   );
 }
@@ -184,7 +190,6 @@ function OperatorList({ tabs }) {
           standardRates={data.standardRates || {}}
           engagements={data.engagements}
           workRoles={data.workRoles || []}
-          referrers={data.referrers || []}
           onClose={() => setEditing(null)}
           onSaved={(msg, title) => { setEditing(null); toast.success(msg, { title }); reload(); }}
         />
@@ -194,12 +199,12 @@ function OperatorList({ tabs }) {
 }
 
 /** Create or edit one operator. Mandatory: name, mobile, and (when creating) username and password. */
-function OperatorForm({ op, computers, contractors = [], payTypes = [], standardRates = {}, engagements = [], workRoles = [], referrers = [], onClose, onSaved }) {
+function OperatorForm({ op, computers, contractors = [], payTypes = [], standardRates = {}, engagements = [], workRoles = [], onClose, onSaved }) {
   const isNew = !op;
   const b = op?.basis || {};
   const [v, setV] = useState({
     name: op?.name || '', mobile: mobileDigits(op?.mobile), username: op?.username || '', password: '', pc: op?.pc || '', active: true /* a new login works at once */, address: op?.address || '',
-    engagement: b.engagement || 'contractor', referredBy: b.referredBy || '', workRole: b.workRole || 'entry', contractorId: b.contractorId ? String(b.contractorId) : '', payType: b.payType || '', payRate: b.payRate === '' || b.payRate == null ? '' : String(b.payRate),
+    engagement: b.engagement || 'contractor', referredBy: b.referredByList?.length ? [...b.referredByList] : b.referredBy ? String(b.referredBy).split(';').map((x) => x.trim()).filter(Boolean) : [''], workRole: b.workRole || 'entry', contractorId: b.contractorId ? String(b.contractorId) : '', payType: b.payType || '', payRate: b.payRate === '' || b.payRate == null ? '' : String(b.payRate),
   });
   const [proof, setProof] = useState(null); // { name, type, size, data } picked now
   const [removeProof, setRemoveProof] = useState(false);
@@ -224,7 +229,13 @@ function OperatorForm({ op, computers, contractors = [], payTypes = [], standard
     if (v.payType && v.payRate === '' && !(standardRates[v.payType] > 0)) e.payRate = 'No standard rate for this yet. Enter a rate, or set it in Contractor payment > Standard rates.';
     else if (v.payType && v.payRate !== '' && !(Number(v.payRate) > 0)) e.payRate = v.payType === 'project' ? 'Enter the amount for the whole project.' : 'Enter the rate in rupees.';
     if (!v.payType && ['freelance', 'referral'].includes(v.engagement)) e.payType = 'Choose how this person is paid.';
-    if (v.engagement === 'referral' && !v.referredBy.trim()) e.referredBy = 'Enter the office staff member who referred this person.';
+    if (v.engagement === 'referral') {
+      const names = v.referredBy.map((x) => x.trim()).filter(Boolean);
+      const low = names.map((x) => x.toLowerCase());
+      if (!names.length) e.referredBy = 'Enter the office staff member who referred this person.';
+      else if (low.some((x, i) => low.indexOf(x) !== i)) e.referredBy = 'The same staff member is entered twice.';
+      else if (names.join('; ').length > 255) e.referredBy = 'The names are too long together. Shorten them.';
+    }
     setErrors(e);
     return !Object.keys(e).length;
   };
@@ -248,10 +259,10 @@ function OperatorForm({ op, computers, contractors = [], payTypes = [], standard
     setBusy(true);
     try {
       if (isNew) {
-        await api.post('/admin/operators', { ...v, username: v.username.trim().toLowerCase(), contractorId: v.engagement === 'contractor' ? v.contractorId : '', referredBy: v.engagement === 'referral' ? v.referredBy : '', addressProof: proof, ...photoBody(photo) });
+        await api.post('/admin/operators', { ...v, username: v.username.trim().toLowerCase(), contractorId: v.engagement === 'contractor' ? v.contractorId : '', referredBy: v.engagement === 'referral' ? v.referredBy.map((x) => x.trim()).filter(Boolean) : '', addressProof: proof, ...photoBody(photo) });
         onSaved(`${v.name} can log in now as "${v.username.trim().toLowerCase()}".`, 'Operator created');
       } else {
-        const body = { name: v.name, mobile: v.mobile, pc: v.pc, engagement: v.engagement, contractorId: v.engagement === 'contractor' ? v.contractorId : '', referredBy: v.engagement === 'referral' ? v.referredBy : '', workRole: v.workRole, payType: v.payType, payRate: v.payRate, address: v.address, ...photoBody(photo) };
+        const body = { name: v.name, mobile: v.mobile, pc: v.pc, engagement: v.engagement, contractorId: v.engagement === 'contractor' ? v.contractorId : '', referredBy: v.engagement === 'referral' ? v.referredBy.map((x) => x.trim()).filter(Boolean) : '', workRole: v.workRole, payType: v.payType, payRate: v.payRate, address: v.address, ...photoBody(photo) };
         if (v.password) body.password = v.password;
         if (proof) body.addressProof = proof; else if (removeProof) body.removeAddressProof = true;
         await api.put(`/admin/operators/${op.id}`, body);
@@ -328,10 +339,24 @@ function OperatorForm({ op, computers, contractors = [], payTypes = [], standard
           {v.engagement === 'referral' && (
             <div className={`fld ${errors.referredBy ? 'red' : ''}`} style={{ marginBottom: 10 }}>
               <label htmlFor="op-ref"><span>Referred by (office staff) <span className="req">*</span></span></label>
-              <input id="op-ref" list="op-referrers" maxLength={120} placeholder="Name of the staff member" value={v.referredBy}
-                onChange={(e) => { setV({ ...v, referredBy: e.target.value }); setErrors({ ...errors, referredBy: null }); }} />
-              <datalist id="op-referrers">{referrers.map((r) => <option key={r} value={r} />)}</datalist>
-              {errors.referredBy ? <div className="msg">{errors.referredBy}</div> : <div className="msg help">Pick a name or type a new one.</div>}
+              {v.referredBy.map((name, i) => (
+                <div key={i} className="row" style={{ gap: 6, marginBottom: 6 }}>
+                  <input id={i === 0 ? 'op-ref' : `op-ref-${i + 1}`} autoComplete="off" maxLength={120} placeholder={i === 0 ? 'Name of the staff member' : 'Another staff member'} value={name} style={{ flex: 1 }}
+                    aria-label={`Staff member ${i + 1}`}
+                    onChange={(e) => { const list = [...v.referredBy]; list[i] = e.target.value; setV({ ...v, referredBy: list }); setErrors({ ...errors, referredBy: null }); }} />
+                  {v.referredBy.length > 1 && (
+                    <button type="button" className="btn btn-sm btn-ghost" aria-label={`Remove ${name || 'this staff member'}`} title="Remove"
+                      onClick={() => setV({ ...v, referredBy: v.referredBy.filter((_, j) => j !== i) })}>✕</button>
+                  )}
+                </div>
+              ))}
+              {v.referredBy.length < 5 && (
+                <button type="button" className="btn btn-sm" style={{ marginBottom: 4 }} disabled={!v.referredBy[v.referredBy.length - 1]?.trim()}
+                  onClick={() => { setV({ ...v, referredBy: [...v.referredBy, ''] }); setTimeout(() => document.getElementById(`op-ref-${v.referredBy.length + 1}`)?.focus(), 0); }}>
+                  + Add another staff member
+                </button>
+              )}
+              {errors.referredBy ? <div className="msg">{errors.referredBy}</div> : <div className="msg help">Type the staff member's name. Use "+ Add another staff member" when more than one person referred them.</div>}
             </div>
           )}
           {v.engagement === 'contractor' && (
@@ -368,7 +393,9 @@ function OperatorForm({ op, computers, contractors = [], payTypes = [], standard
               <label htmlFor="op-rate"><span>{v.payType === 'project' ? 'Amount for the whole project (₹)' : `Rate per ${payTypes.find((t) => t.key === v.payType)?.unit} (₹)`}</span></label>
               <input id="op-rate" type="number" min="0" step="0.01" value={v.payRate} onChange={(e) => { setV({ ...v, payRate: e.target.value }); setErrors({ ...errors, payRate: null }); }} placeholder={standardRates[v.payType] > 0 ? String(standardRates[v.payType]) : v.payType === 'project' ? '15000' : v.payType === 'per_book' ? '0.50' : ''} />
               {errors.payRate ? <div className="msg">{errors.payRate}</div>
-                : <div className="msg help">{standardRates[v.payType] > 0 ? `Leave empty to use the standard rate ₹${standardRates[v.payType]}.` : 'No standard rate set for this yet.'}</div>}
+                : <div className="msg help">{v.engagement === 'contractor' && v.contractorId && contractors.find((k) => String(k.id) === String(v.contractorId))?.terms !== 'Not set'
+                  ? `Leave empty to use the contractor's rate (${contractors.find((k) => String(k.id) === String(v.contractorId))?.terms}).`
+                  : standardRates[v.payType] > 0 ? `Leave empty to use the standard rate ₹${standardRates[v.payType]}.` : 'No standard rate set for this yet.'}</div>}
             </div>
           )}
         </div>

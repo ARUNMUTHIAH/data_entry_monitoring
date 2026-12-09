@@ -7,6 +7,7 @@
 //   HSTS_INCLUDE_SUBDOMAINS=false  send HSTS without includeSubDomains (when other subdomains are not fully HTTPS yet)
 //   CORS_ORIGINS=https://a,https://b  other sites allowed to call the API from a browser (none by default)
 import crypto from 'node:crypto';
+import { logError, reqInfo } from './appLog.js';
 import helmet from 'helmet';
 
 const envList = (v) => String(v || '').split(',').map((s) => s.trim().replace(/\/$/, '')).filter(Boolean);
@@ -161,11 +162,15 @@ export function loginBlocked(username, ip) {
   }
   return 0;
 }
+/** Counts a wrong password. Returns true when this one locked the username or the address. */
 export function loginFailed(username, ip) {
-  for (const k of [keyU(username), keyI(ip)]) {
+  let locked = false;
+  for (const [k, max] of [[keyU(username), MAX_PER_USER], [keyI(ip), MAX_PER_IP]]) {
     const f = count(k);
     if (f) f.n += 1; else fails.set(k, { n: 1, first: Date.now() });
+    if (fails.get(k).n === max) locked = true;
   }
+  return locked;
 }
 export function loginSucceeded(username) { fails.delete(keyU(username)); }
 setInterval(() => { for (const k of fails.keys()) count(k); }, WINDOW_MS).unref();
@@ -210,6 +215,9 @@ export function errorHandler(err, req, res, _next) {
 /** Logs an unexpected error with a short reference the user can quote; returns the reference. */
 export function serverErrorRef(err, req) {
   const ref = crypto.randomBytes(4).toString('hex');
-  console.error(`[${ref}] ${req?.method || ''} ${req?.path || ''}`, err);
+  rawConsoleError(`[${ref}] ${req?.method || ''} ${req?.path || ''}`, err);
+  // Kept in the system log with the reference the user sees, so it can be found from the user's message
+  logError('error', `Server error ${ref}: ${err?.message || err}`, { ...reqInfo(req), ref, status: 500, details: { stack: err?.stack, code: err?.code, sql: err?.sqlMessage } });
   return ref;
 }
+const rawConsoleError = console.error.bind(console);

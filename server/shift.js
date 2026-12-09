@@ -113,9 +113,37 @@ async function recompute(conn, attId) {
   await conn.query(
     `UPDATE attendance_days a SET
        entering_seconds = (SELECT COALESCE(SUM(TIMESTAMPDIFF(SECOND, started_at, COALESCE(ended_at, UTC_TIMESTAMP()))), 0) FROM activity_segments WHERE attendance_id = a.id AND kind = 'entering'),
-       break_seconds    = (SELECT COALESCE(SUM(TIMESTAMPDIFF(SECOND, started_at, COALESCE(ended_at, UTC_TIMESTAMP()))), 0) FROM activity_segments WHERE attendance_id = a.id AND kind IN ('break','lunch','idle')),
-       idle_seconds     = 0
+       break_seconds    = (SELECT COALESCE(SUM(TIMESTAMPDIFF(SECOND, started_at, COALESCE(ended_at, UTC_TIMESTAMP()))), 0) FROM activity_segments WHERE attendance_id = a.id AND kind IN ('break','lunch','idle'))
      WHERE a.id = ?`, [attId]);
+}
+
+/* ---------------- Idle time ----------------
+   Idle = working time (logged in, not on a break) with no keyboard or mouse use for IDLE_AFTER_MIN minutes or more.
+   The whole quiet stretch counts. It is added to attendance_days.idle_seconds when the stretch ends (the screen is
+   used again, or the operator logs out); a stretch still going on is added live by idleNowSql / idleNow.
+   Login and "Take a break" / "End break" set last_active_at to now, so a stretch never spans a logout or a break.
+   Idle time is part of the working time (it is not taken off): it shows how much of it the screen was not used. */
+export const IDLE_AFTER_MIN = 5;
+const IDLE_AFTER_MS = IDLE_AFTER_MIN * 60 * 1000;
+
+/** Seconds of a quiet stretch from `from` to `to` that count as idle (0 when shorter than the limit). */
+const idleGap = (from, to) => {
+  if (!from || !to) return 0;
+  const ms = new Date(to).getTime() - new Date(from).getTime();
+  return ms >= IDLE_AFTER_MS ? Math.round(ms / 1000) : 0;
+};
+
+/** SQL for the idle seconds of attendance_days row `a`, including a quiet stretch still going on now. */
+export const idleNowSql = (a = 'a') => `(${a}.idle_seconds + CASE WHEN ${a}.logout_at IS NULL AND ${a}.last_active_at IS NOT NULL
+    AND ${a}.last_active_at <= UTC_TIMESTAMP() - INTERVAL ${IDLE_AFTER_MIN} MINUTE
+    AND EXISTS (SELECT 1 FROM activity_segments ix WHERE ix.attendance_id = ${a}.id AND ix.ended_at IS NULL AND ix.kind = 'entering')
+    THEN TIMESTAMPDIFF(SECOND, ${a}.last_active_at, UTC_TIMESTAMP()) ELSE 0 END)`;
+
+/** Idle seconds of a day row, with its open segment (if any), including a quiet stretch still going on now. */
+export function idleNow(a, open) {
+  if (!a) return 0;
+  const live = !a.logout_at && open?.kind === 'entering' ? idleGap(a.last_active_at, new Date()) : 0;
+  return Number(a.idle_seconds || 0) + live;
 }
 
 export async function todayAttendance(code, date = localDate()) {
@@ -140,7 +168,8 @@ export async function startShift(user, project) {
     await conn.query(
       `INSERT INTO attendance_days (operator_code, work_date, shift_id, computer_id, login_at, last_active_at, late_minutes, status)
        VALUES (?, ?, ?, ?, UTC_TIMESTAMP(), UTC_TIMESTAMP(), ?, 'present')
-       ON DUPLICATE KEY UPDATE logout_at = NULL, left_early = 0, last_active_at = UTC_TIMESTAMP()`,
+       ON DUPLICATE KEY UPDATE logout_at = NULL, left_early = 0, last_active_at = UTC_TIMESTAMP(),
+         end_note = IF(end_note LIKE 'Logged out automatically%', NULL, end_note)`,
       [user.id, date, project.shift?.id || null, o?.computer_id || null, lateMin]);
     const [[a]] = await conn.query('SELECT id FROM attendance_days WHERE operator_code = ? AND work_date = ? FOR UPDATE', [user.id, date]);
     // Logging in starts working time (a break left open earlier is closed now). Before the shift start it is
@@ -186,6 +215,12 @@ export async function toggleBreak(code, want) {
     const toBreak = want === undefined || want === null ? !onBreakNow : !!want;
     // Already in the state asked for (e.g. a double click): nothing to change
     if (toBreak === onBreakNow && open) { await conn.commit(); return { onBreak: onBreakNow, since: open.started_at }; }
+    // Taking a break after a quiet stretch while working: that stretch was idle
+    if (toBreak && open?.kind === 'entering') {
+      const [[r]] = await conn.query('SELECT last_active_at FROM attendance_days WHERE id = ?', [a.id]);
+      const gap = idleGap(r?.last_active_at, new Date());
+      if (gap) await conn.query('UPDATE attendance_days SET idle_seconds = idle_seconds + ? WHERE id = ?', [gap, a.id]);
+    }
     await closeOpen(conn, a.id);
     // Back from a break: working time (or "away" before the shift start)
     const kind = toBreak ? 'break' : scheduledKind(project, localDate());
@@ -198,8 +233,12 @@ export async function toggleBreak(code, want) {
   } catch (e) { await conn.rollback(); throw e; } finally { conn.release(); }
 }
 
-/** End of shift (or a logout): time stops, the logout time and the note are kept. */
-export async function endShift(code, project, note = null) {
+/**
+ * End of shift (or a logout): time stops, the logout time and the note are kept.
+ * opts.atLastActivity: the time stops at the last sign of work, not now (auto logout after the screen was left idle).
+ * opts.event: what is written to the operator's timeline (logout | idle_logout).
+ */
+export async function endShift(code, project, note = null, opts = {}) {
   const conn = await db().getConnection();
   try {
     await conn.beginTransaction();
@@ -214,15 +253,66 @@ export async function endShift(code, project, note = null) {
       return a?.id ?? null;
     }
     const date = String(a.work_date).slice(0, 10); // DATE columns come back as 'YYYY-MM-DD'
-    await closeOpen(conn, a.id);
+    // Logout time: now, or (auto logout when idle) the last sign of work, never before the login
+    const now = new Date();
+    let at = now;
+    if (opts.atLastActivity) {
+      const last = [a.last_active_at, a.login_at].filter(Boolean).map((d) => new Date(d).getTime());
+      if (last.length) at = new Date(Math.min(now.getTime(), Math.max(...last)));
+    } else {
+      // Logging out after a quiet stretch while working: that stretch was idle
+      const open = await openSegment(conn, a.id);
+      const gap = open?.kind === 'entering' ? idleGap(a.last_active_at, at) : 0;
+      if (gap) await conn.query('UPDATE attendance_days SET idle_seconds = idle_seconds + ? WHERE id = ?', [gap, a.id]);
+    }
+    await conn.query('UPDATE activity_segments SET ended_at = GREATEST(started_at, ?) WHERE attendance_id = ? AND ended_at IS NULL', [at, a.id]);
     const st = shiftTimes(project, date);
-    const early = st ? Date.now() < st.end.getTime() : false; // a day off has no end to leave early from
-    await conn.query('UPDATE attendance_days SET logout_at = UTC_TIMESTAMP(), left_early = ?, end_note = COALESCE(?, end_note) WHERE id = ?', [early ? 1 : 0, note ? String(note).slice(0, 500) : null, a.id]);
+    const early = st ? at.getTime() < st.end.getTime() : false; // a day off has no end to leave early from
+    await conn.query('UPDATE attendance_days SET logout_at = ?, left_early = ?, end_note = COALESCE(?, end_note) WHERE id = ?', [at, early ? 1 : 0, note ? String(note).slice(0, 500) : null, a.id]);
     await recompute(conn, a.id);
-    await conn.query("INSERT INTO operator_events (operator_code, event_type, detail) VALUES (?, 'logout', ?)", [code, note ? String(note).slice(0, 255) : null]);
+    const ev = opts.event === 'idle_logout' ? 'idle_logout' : 'logout';
+    await conn.query('INSERT INTO operator_events (operator_code, event_type, detail, occurred_at) VALUES (?, ?, ?, ?)', [code, ev, note ? String(note).slice(0, 255) : null, at]);
     await conn.commit();
     return a.id;
   } catch (e) { await conn.rollback(); throw e; } finally { conn.release(); }
+}
+
+/** Minutes before the shift end that a day was logged out (0 when not early, on a day off, or still in). */
+export function earlyMinutes(project, a) {
+  if (!a?.logout_at || !a.left_early) return 0;
+  const st = shiftTimes(project, String(a.work_date).slice(0, 10));
+  if (!st) return 0;
+  return Math.max(0, Math.round((st.end.getTime() - new Date(a.logout_at).getTime()) / 60000));
+}
+
+/**
+ * Each login and logout of some operators on some days, from their timeline (operator_events), in order:
+ * { 'OP-05|2026-12-04': [{ in: Date, out: Date | null, how: 'logout' | 'idle_logout' | 'auto' | null }] }.
+ * A day can have several (log out for lunch, log in again).
+ */
+export async function sessionsOf(codes, from, to) {
+  if (!codes.length) return {};
+  const [rows] = await db().query(
+    `SELECT operator_code c, event_type t, occurred_at at, ${sqlDay('occurred_at')} d FROM operator_events
+     WHERE operator_code IN (?) AND event_type IN ('login','logout','idle_logout') AND ${sqlDay('occurred_at')} BETWEEN ? AND ?
+     ORDER BY occurred_at, id`, [codes, from, to]);
+  const out = {};
+  for (const r of rows) {
+    const k = `${r.c}|${String(r.d instanceof Date ? r.d.toISOString() : r.d).slice(0, 10)}`;
+    const list = (out[k] ||= []);
+    const last = list[list.length - 1];
+    if (r.t === 'login') {
+      // Already in: a login within 2 minutes is the same sitting (e.g. a second tab). A later one means the
+      // earlier login ended without a logout being recorded (browser closed, PC shut down): a new session starts
+      // and the earlier one is shown with its logout unknown.
+      if (last && !last.out) {
+        if (new Date(r.at) - last.in < 2 * 60 * 1000) continue;
+        last.how = 'missing';
+      }
+      list.push({ in: new Date(r.at), out: null, how: null });
+    } else if (last && !last.out) { last.out = new Date(r.at); last.how = r.t; }
+  }
+  return out;
 }
 
 /* ---------------- Activity ----------------
@@ -248,13 +338,16 @@ export async function recordActivity(code, idleSeconds) {
   const conn = await db().getConnection();
   try {
     await conn.beginTransaction();
-    const [[a]] = await conn.query('SELECT id, logout_at FROM attendance_days WHERE operator_code = ? AND work_date = ? FOR UPDATE', [code, localDate()]);
+    const [[a]] = await conn.query('SELECT id, logout_at, login_at, last_active_at FROM attendance_days WHERE operator_code = ? AND work_date = ? FOR UPDATE', [code, localDate()]);
     if (!a || a.logout_at) { await conn.commit(); return { state: 'out' }; }
-    // Keep the newest of what is stored and what the screen reports
-    await conn.query(
-      'UPDATE attendance_days SET last_active_at = GREATEST(COALESCE(last_active_at, login_at, UTC_TIMESTAMP()), UTC_TIMESTAMP() - INTERVAL ? SECOND) WHERE id = ?',
-      [idle, a.id]);
     const open = await openSegment(conn, a.id);
+    // Keep the newest of what is stored and what the screen reports (several open tabs: the most recent use wins)
+    const prev = a.last_active_at || a.login_at;
+    const reported = new Date(Date.now() - idle * 1000);
+    const newest = prev && new Date(prev) > reported ? new Date(prev) : reported;
+    // The screen was used again after a quiet stretch while working: that stretch was idle
+    const gap = open?.kind === 'entering' ? idleGap(prev, newest) : 0;
+    await conn.query('UPDATE attendance_days SET last_active_at = ?, idle_seconds = idle_seconds + ? WHERE id = ?', [newest, gap, a.id]);
     await recompute(conn, a.id);
     await conn.commit();
     return { state: open?.kind === 'break' ? 'break' : 'entering' };

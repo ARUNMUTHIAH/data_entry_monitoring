@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { api } from '../api.js';
-import { useReaderStatus, writeTag } from '../readerAgent.js';
+import { AGENT_MISSING, AGENT_SETUP_URL, useReaderStatus, writeTag } from '../readerAgent.js';
 
 const TYPE_TEXT = { classic1k: 'MIFARE Classic 1K', classic4k: 'MIFARE Classic 4K', ultralight: 'MIFARE Ultralight / NTAG', iso15693: 'ISO 15693', pages: 'tag' };
 const spaced = (t) => String(t || '').replace(/(.{4})(?=.)/g, '$1 ');
@@ -81,7 +81,7 @@ export default function TagWriter({ items, heading = 'Write accession to tag', o
     return () => window.removeEventListener('keydown', onKey);
   }, [onClose]);
 
-  const noReader = reader.agent === 'missing' ? 'The RFID reader agent is not running on this PC. Start it with "npm run reader", then try again.'
+  const noReader = reader.agent === 'missing' ? AGENT_MISSING
     : reader.agent === 'running' && !reader.online ? 'No RFID reader is plugged in. Connect the reader to this PC.' : null;
   const next = left[0];
   const one = items.length === 1 ? items[0] : null;
@@ -89,7 +89,7 @@ export default function TagWriter({ items, heading = 'Write accession to tag', o
   const d1 = one && done[one.key];
 
   return (
-    <div className="overlay" onMouseDown={(e) => { if (e.target === e.currentTarget && !busy.current) onClose(); }}>
+    <div className="overlay">
       <div className="modal tag-writer" role="dialog" aria-modal="true" aria-labelledby="tw-title">
         <h2 id="tw-title">{heading}</h2>
         {one && (
@@ -107,7 +107,7 @@ export default function TagWriter({ items, heading = 'Write accession to tag', o
                 {d1?.takenFrom?.length > 0 && <div className="small">The tag had accession {d1.takenFrom.join(', ')}. It is overwritten, and that record no longer has this tag.</div>}
                 {d1?.replaced && <div className="small">This tag replaces the book's old tag {spaced(d1.replaced)}.</div>}
                 {d1 && TYPE_TEXT[d1.type] && <div className="small muted">{TYPE_TEXT[d1.type]} tag{d1.model ? ` · ${d1.model} data model` : ' · plain text'}</div>}</>
-              : noReader ? <b>{noReader}</b>
+              : noReader ? <><b>{noReader}</b>{reader.agent === 'missing' && <div><a className="btn btn-sm" style={{ marginTop: 6 }} href={AGENT_SETUP_URL} download>Download reader setup</a></div>}</>
                 : st.step === 'working' ? <b>{st.msg}</b>
                   : st.step === 'error'
                     ? <><b>Not written.</b><div className="small">{st.msg}</div><div className="small muted">Fix this, or take the tag off and place it again.</div></>

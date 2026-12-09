@@ -13,18 +13,41 @@ const here = path.dirname(fileURLToPath(import.meta.url));
 const envFile = path.join(here, '.env');
 if (fs.existsSync(envFile)) process.loadEnvFile(envFile);
 
-const DB_NAME = process.env.DB_NAME || 'data_entry_monitor';
-if (!/^[A-Za-z0-9_]+$/.test(DB_NAME)) throw new Error('DB_NAME may only contain letters, digits and _');
-const base = {
-  host: process.env.DB_HOST || 'localhost',
-  port: Number(process.env.DB_PORT || 3306),
-  user: process.env.DB_USER,
-  password: process.env.DB_PASSWORD,
-  charset: 'utf8mb4',
-  connectTimeout: 10000,
-  timezone: 'Z', // dates are stored in UTC and shown in local time by the app
-  dateStrings: ['DATE'], // DATE columns (work days, project start) come back as 'YYYY-MM-DD'
-};
+/** The connection used when nothing else is set: MySQL on this computer. */
+export const DEFAULT_DB = { DB_HOST: 'localhost', DB_PORT: '3306', DB_USER: 'root', DB_PASSWORD: 'cqr123', DB_NAME: 'data_entry_monitor' };
+export const DB_KEYS = Object.keys(DEFAULT_DB);
+/**
+ * The connection saved from the gear button on the login page (or Settings). It is kept in its own file, outside the
+ * program files, so it stays the same after a restart, a new version or a deploy, until it is changed again.
+ * DB_SETTINGS_FILE (set by the desktop app) or server/storage/db-settings.json. What is saved there wins over .env.
+ */
+export const SAVED_DB_FILE = process.env.DB_SETTINGS_FILE || path.join(here, 'storage', 'db-settings.json');
+try {
+  const saved = JSON.parse(fs.readFileSync(SAVED_DB_FILE, 'utf8'));
+  for (const k of DB_KEYS) {
+    if (typeof saved?.[k] === 'string' && (saved[k] !== '' || k === 'DB_PASSWORD')) process.env[k] = saved[k];
+  }
+} catch { /* nothing saved yet */ }
+for (const [k, v] of Object.entries(DEFAULT_DB)) if (process.env[k] === undefined || (k !== 'DB_PASSWORD' && process.env[k] === '')) process.env[k] = v;
+
+/** Connection settings, read from process.env each time (they can be changed from the login page: server/dbSettings.js). */
+export function connSettings(env = process.env) {
+  const name = env.DB_NAME || 'data_entry_monitor';
+  if (!/^[A-Za-z0-9_]+$/.test(name)) throw new Error('DB_NAME may only contain letters, digits and _');
+  return {
+    name,
+    base: {
+      host: env.DB_HOST || 'localhost',
+      port: Number(env.DB_PORT || 3306),
+      user: env.DB_USER,
+      password: env.DB_PASSWORD,
+      charset: 'utf8mb4',
+      connectTimeout: 10000,
+      timezone: 'Z', // dates are stored in UTC and shown in local time by the app
+      dateStrings: ['DATE'], // DATE columns (work days, project start) come back as 'YYYY-MM-DD'
+    },
+  };
+}
 
 let pool;
 export const db = () => pool;
@@ -112,6 +135,7 @@ async function sqlStatements(file) {
 
 /** Creates the database and tables if they are missing (same statements as schema.sql), after bringing old tables up to date. */
 export async function initDb() {
+  const { name: DB_NAME, base } = connSettings();
   const admin = await mysql.createConnection(base);
   try {
     await admin.query(`CREATE DATABASE IF NOT EXISTS \`${DB_NAME}\` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci`);
@@ -123,7 +147,9 @@ export async function initDb() {
     const [[{ n }]] = await admin.query('SELECT COUNT(*) n FROM projects');
     if (!n) {
       const pw = process.env.INITIAL_ADMIN_PASSWORD;
-      if (!pw || pw.length < 6) throw new Error('New database: set INITIAL_ADMIN_PASSWORD (6 or more characters) in server/.env for the first "admin" login.');
+      const { passwordProblem } = await import('../shared/password.js');
+      const pp = pw ? passwordProblem(pw, 'admin') : 'it is not set.';
+      if (pp) throw new Error(`New database: INITIAL_ADMIN_PASSWORD in server/.env is needed for the first "admin" login, and ${pp.charAt(0).toLowerCase()}${pp.slice(1)}`);
       for (const stmt of await sqlStatements('seed.sql')) await admin.query(stmt);
       const { hashPassword } = await import('./auth.js');
       await admin.query("UPDATE users SET password_hash = ? WHERE username = 'admin'", [hashPassword(pw)]);
@@ -133,6 +159,7 @@ export async function initDb() {
   } finally { await admin.end(); }
   // The database is on another server (each round trip ~0.2 s): keep connections open instead of reconnecting
   // after a minute idle (a new connection costs several round trips), and keep them alive through firewalls.
+  const old = pool;
   pool = mysql.createPool({
     ...base, database: DB_NAME, waitForConnections: true, connectionLimit: 10,
     maxIdle: 10, idleTimeout: 4 * 3600 * 1000, enableKeepAlive: true, keepAliveInitialDelay: 30000,
@@ -143,6 +170,8 @@ export async function initDb() {
   // Open a few connections now so the first saves do not pay for connecting
   const warm = await Promise.all(Array.from({ length: 3 }, () => pool.getConnection().catch(() => null)));
   warm.forEach((c) => c?.release());
+  // Switched to new settings: close the connections to the old database
+  if (old) old.end().catch(() => {});
   return DB_NAME;
 }
 
@@ -231,21 +260,35 @@ export async function peekAccession(fmt, counter = null) {
   return { number: n, accession: formatAccession(n, fmt) };
 }
 
-/** Admin: counter value, highest number used, and how many records have no accession yet. */
-export async function accessionStatus(fmt) {
-  const [[c]] = await pool.query('SELECT next_value FROM accession_counter WHERE id = 1');
-  const [[m]] = await pool.query('SELECT MAX(accession_no) mx, SUM(accession IS NULL) none FROM books');
-  return { next: c.next_value, nextFormatted: formatAccession(c.next_value, fmt), highestUsed: m.mx || null, withoutAccession: Number(m.none || 0) };
+/**
+ * Highest number already used in the series of this format: accessions with the same prefix and suffix
+ * (e.g. LIB000020 counts for prefix "LIB", not for prefix "An"). A new prefix starts a new series.
+ */
+const regexEscape = (s) => String(s || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+async function highestInSeries(conn, fmt) {
+  const re = `^${regexEscape(fmt?.prefix)}[0-9]+${regexEscape(fmt?.suffix)}$`;
+  const [[m]] = await conn.query('SELECT MAX(accession_no) mx FROM books WHERE accession_no IS NOT NULL AND accession REGEXP ?', [re]);
+  return m.mx || null;
 }
 
-/** Admin: set the next number. It cannot go back to or below a number already used, so no duplicate is possible. */
-export async function setNextAccession(n) {
+/** Admin: counter value, highest number used in this format's series, and how many records have no accession yet. */
+export async function accessionStatus(fmt) {
+  const [[c]] = await pool.query('SELECT next_value FROM accession_counter WHERE id = 1');
+  const [[m]] = await pool.query('SELECT SUM(accession IS NULL) none FROM books');
+  return { next: c.next_value, nextFormatted: formatAccession(c.next_value, fmt), highestUsed: await highestInSeries(pool, fmt), withoutAccession: Number(m.none || 0) };
+}
+
+/**
+ * Admin: set the next number. It cannot go back to or below a number already used with the same prefix and
+ * suffix, so no duplicate is possible (saving also skips any number whose full text is taken).
+ */
+export async function setNextAccession(n, fmt) {
   const conn = await pool.getConnection();
   try {
     await conn.beginTransaction();
     await conn.query('SELECT next_value FROM accession_counter WHERE id = 1 FOR UPDATE');
-    const [[m]] = await conn.query('SELECT MAX(accession_no) mx FROM books');
-    if (m.mx && n <= m.mx) throw Object.assign(new Error(`The next number must be above ${m.mx}, the highest accession number already used.`), { code: 'BAD_NEXT' });
+    const mx = await highestInSeries(conn, fmt);
+    if (mx && n <= mx) throw Object.assign(new Error(`The next number must be above ${mx}: ${formatAccession(mx, fmt)} is already used.`), { code: 'BAD_NEXT' });
     await conn.query('UPDATE accession_counter SET next_value = ? WHERE id = 1', [n]);
     await conn.commit();
     return n;
@@ -311,6 +354,7 @@ export async function insertCopies({ fields, quantity, operatorId, isbn13, resul
     const batch = quantity > 1 ? `B-${crypto.randomBytes(5).toString('hex')}` : null;
     const cols = recordToColumns(fields);
     const saved = [];
+    const logRows = [];
     for (let i = 0; i < quantity; i++) {
       const { accession, accession_no } = accs[i];
       const row = {
@@ -318,9 +362,11 @@ export async function insertCopies({ fields, quantity, operatorId, isbn13, resul
         spell_ignore: JSON.stringify(ignore || []), result_label: result.label, result_tone: result.tone, operator_id: operatorId,
       };
       const [r] = await conn.query('INSERT INTO books SET ?', [row]);
-      await conn.query('INSERT INTO book_edit_log SET ?', [{ book_id: r.insertId, accession, action: 'create', changed_by: operatorId, new_values: JSON.stringify(fields) }]);
+      logRows.push([r.insertId, accession, 'create', operatorId, JSON.stringify(fields)]);
       saved.push({ key: String(r.insertId), acc: accession || '' });
     }
+    // The history rows of every copy in one statement (one trip to the database instead of one per copy)
+    await conn.query('INSERT INTO book_edit_log (book_id, accession, action, changed_by, new_values) VALUES ?', [logRows]);
     // Rows that belong with the new books (flags, DDC questions), in the same transaction
     if (afterInsert) await afterInsert(conn, saved.map((x) => Number(x.key)));
     await conn.commit();

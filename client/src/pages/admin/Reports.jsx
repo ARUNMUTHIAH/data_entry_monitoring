@@ -1,8 +1,9 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { useApi } from '../../api.js';
 import { Topbar } from '../../components/AdminLayout.jsx';
 import { DownloadLink, Loading } from '../../components/ui.jsx';
 import { IconDownload } from '../../components/Icons.jsx';
+import { Pager } from '../operator/MyRecords.jsx';
 
 /**
  * Reports: six simple tables, each answering one question, for a period.
@@ -42,11 +43,37 @@ export default function Reports() {
   const { data: list } = useApi('/admin/reports');
   const [kind, setKind] = useState(() => new URLSearchParams(window.location.search).get('r') || 'work');
   const [range, setRange] = useState({ from: '', to: '' });
-  const qs = range.from && range.to ? `?from=${range.from}&to=${range.to}` : '';
-  const { data, error, loading } = useApi(`/admin/reports/${kind}${qs}`);
-  const pick = (k) => { setKind(k); window.history.replaceState(null, '', `?r=${k}`); };
+  const [op, setOp] = useState(() => new URLSearchParams(window.location.search).get('op') || ''); // one operator only
+  const today = iso(new Date());
+  // Wrong dates are refused here, before anything is asked of the server; the old table is not left on screen
+  const dateProblem = range.from && range.to && range.to < range.from ? 'The second date is before the first. Pick a "to" date on or after the "from" date.'
+    : (range.from && range.from > today) || (range.to && range.to > today) ? 'The period cannot be in the future. Pick today or earlier.'
+      : range.from && range.to && (new Date(range.to) - new Date(range.from)) / 86400000 > 400 ? 'Choose a period of at most about a year.' : null;
+  const perPerson = !!list?.reports?.find((r) => r.key === kind)?.perPerson;
+  const opQ = perPerson && op ? op : '';
+  const params = new URLSearchParams({ ...(range.from && range.to && !dateProblem ? { from: range.from, to: range.to } : {}), ...(opQ ? { op: opQ } : {}) }).toString();
+  const { data, error, loading } = useApi(`/admin/reports/${kind}${params ? `?${params}` : ''}`);
+  const keepUrl = (k, o) => window.history.replaceState(null, '', `?r=${k}${o ? `&op=${encodeURIComponent(o)}` : ''}`);
+  const pick = (k) => { setKind(k); keepUrl(k, op); };
+  const pickOp = (o) => { setOp(o); keepUrl(kind, o); };
   const from = range.from || data?.from || '';
   const to = range.to || data?.to || '';
+  const dlQs = `from=${from}&to=${to}${opQ ? `&op=${encodeURIComponent(opQ)}` : ''}`;
+  // Search and pages (on screen only; the downloads always hold the whole report)
+  const [q, setQ] = useState('');
+  const [page, setPage] = useState(1);
+  const [perPage, setPerPage] = useState(25);
+  useEffect(() => { setPage(1); }, [kind, params, q, perPage]);
+  const allRows = data?.rows || [];
+  const needle = q.trim().toLowerCase();
+  const found = !needle || !data ? allRows
+    : allRows.filter((row) => data.columns.some((c) => String(show(c, row[c.key]) ?? '').toLowerCase().includes(needle)));
+  const pages = Math.max(1, Math.ceil(found.length / perPage));
+  const cur = Math.min(page, pages);
+  const shown = found.slice((cur - 1) * perPage, cur * perPage);
+  // Nothing to download: no rows in the report, or still loading / a wrong date
+  const noData = !!dateProblem || !data || loading || allRows.length === 0;
+  const noDataTip = dateProblem ? 'Fix the dates first' : allRows.length === 0 ? 'Nothing to download: the report has no rows for this period' : undefined;
 
   return (
     <>
@@ -68,16 +95,28 @@ export default function Reports() {
                 {presets().map(([label, f, t]) => (
                   <button key={label} className={`btn btn-sm ${from === f && to === t ? 'btn-on' : ''}`} onClick={() => setRange({ from: f, to: t })}>{label}</button>
                 ))}
-                <input type="date" className="date-input" value={from} max={to} onChange={(e) => setRange({ from: e.target.value, to })} aria-label="From" />
+                <input type="date" className="date-input" value={from} max={to && to < today ? to : today} onChange={(e) => setRange({ from: e.target.value, to })} aria-label="From" aria-invalid={!!dateProblem} />
                 <span className="small muted">to</span>
-                <input type="date" className="date-input" value={to} min={from} onChange={(e) => setRange({ from, to: e.target.value })} aria-label="To" />
+                <input type="date" className="date-input" value={to} min={from} max={today} onChange={(e) => setRange({ from, to: e.target.value })} aria-label="To" aria-invalid={!!dateProblem} />
+                {perPerson && data?.people && (
+                  <>
+                    <b className="small" style={{ marginLeft: 8 }}>Operator</b>
+                    <select className="date-input" value={opQ} onChange={(e) => pickOp(e.target.value)} aria-label="Operator">
+                      <option value="">Everyone</option>
+                      {data.people.map((o) => <option key={o.id} value={o.id}>{o.name}{o.disabled ? ' (disabled)' : ''}</option>)}
+                    </select>
+                  </>
+                )}
               </div>
               <div className="row" style={{ gap: 6 }}>
-                <DownloadLink className="btn btn-sm" url={`/api/admin/reports/${kind}/xlsx?from=${from}&to=${to}`} title="Excel workbook (.xlsx) with real numbers, totals and filters"><IconDownload size={13} /> Excel</DownloadLink>
-                <DownloadLink className="btn btn-sm" url={`/api/admin/reports/${kind}/pdf?from=${from}&to=${to}`} title="PDF to print or share"><IconDownload size={13} /> PDF</DownloadLink>              </div>
+                <DownloadLink className="btn btn-sm" url={`/api/admin/reports/${kind}/xlsx?${dlQs}`} disabled={noData} title={noDataTip || 'Excel workbook (.xlsx) with real numbers, totals and filters'}><IconDownload size={13} /> Excel</DownloadLink>
+                <DownloadLink className="btn btn-sm" url={`/api/admin/reports/${kind}/pdf?${dlQs}`} disabled={noData} title={noDataTip || 'PDF to print or share'}><IconDownload size={13} /> PDF</DownloadLink>
+              </div>
             </div>
 
-            {!data ? <Loading error={error} /> : (
+            {dateProblem ? <div className="card" role="alert" style={{ color: 'var(--red)' }}>{dateProblem}</div>
+              : error && data ? <div className="card" role="alert" style={{ color: 'var(--red)' }}>{error}</div>
+              : !data ? <Loading error={error} /> : (
               <div className={`card rep-card ${loading ? 'rep-loading' : ''}`}>
                 <div className="rep-head">
                   <div>
@@ -89,28 +128,34 @@ export default function Reports() {
                     <div className="tiny muted">{data.project} · made {data.generated}</div>
                   </div>
                 </div>
+                {allRows.length > 0 && (
+                  <div className="rep-tools no-print">
+                    <input type="search" className="fb-input rep-search" placeholder="Search this report" value={q} onChange={(e) => setQ(e.target.value)} aria-label="Search this report" maxLength={100} />
+                    {needle && <span className="small muted">{found.length} of {allRows.length} rows match</span>}
+                  </div>
+                )}
                 <div style={{ overflowX: 'auto' }}>
                   <table className="table rep-table">
-                    <thead><tr>{data.columns.map((c) => <th key={c.key} className={numeric(c) ? 'r' : ''}>{c.label}</th>)}</tr></thead>
+                    <thead><tr><th className="r rep-sno">S.No</th>{data.columns.map((c) => <th key={c.key} className={numeric(c) ? 'r' : ''}>{c.label}</th>)}</tr></thead>
                     <tbody>
-                      {data.rows.length === 0 && <tr><td colSpan={data.columns.length} className="muted">Nothing in this period.</td></tr>}
-                      {data.rows.map((row, i) => (
+                      {allRows.length === 0 && <tr><td colSpan={data.columns.length + 1} className="muted">Nothing in this period.</td></tr>}
+                      {allRows.length > 0 && found.length === 0 && <tr><td colSpan={data.columns.length + 1} className="muted">No rows match "{q.trim()}".</td></tr>}
+                      {shown.map((row, i) => (
                         <tr key={i} className={row._tone ? `rep-${row._tone}` : ''}>
+                          <td className="r muted rep-sno">{(cur - 1) * perPage + i + 1}</td>
                           {data.columns.map((c, j) => (
                             <td key={c.key} className={`${numeric(c) ? 'r' : ''} ${j === 0 ? 'bold' : ''} ${tone(c, row[c.key])}`}>{show(c, row[c.key])}</td>
                           ))}
                         </tr>
                       ))}
                     </tbody>
-                    {data.rows.length > 0 && (
-                      <tfoot><tr>{data.columns.map((c) => <td key={c.key} className={numeric(c) ? 'r' : ''}>{show(c, data.total[c.key])}</td>)}</tr></tfoot>
+                    {allRows.length > 0 && (
+                      <tfoot><tr><td />{data.columns.map((c) => <td key={c.key} className={numeric(c) ? 'r' : ''}>{show(c, data.total[c.key])}</td>)}</tr></tfoot>
                     )}
                   </table>
                 </div>
-                <div className="rep-notes">
-                  <b>How to read this</b>
-                  <ul>{data.notes.map((x) => <li key={x}>{x}</li>)}</ul>
-                </div>
+                {found.length > 0 && <div className="no-print"><Pager page={cur} pages={pages} total={found.length} perPage={perPage} onPage={setPage} onPerPage={setPerPage} /></div>}
+                {needle && found.length > 0 && <div className="tiny muted" style={{ marginTop: 6 }}>The total row is for the whole report, not only the rows found.</div>}
               </div>
             )}
           </div>

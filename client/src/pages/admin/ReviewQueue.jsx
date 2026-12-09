@@ -114,7 +114,7 @@ export default function ReviewQueue() {
                   <div className="field-box" style={{ background: '#fff' }}><div className="k">Suggested</div><div className="v green mono" style={{ fontSize: 14 }}>{cur.suggested}</div></div>
                 </div>
               </div>
-              <div style={{ marginTop: 'auto', paddingTop: 16 }}>
+              <div style={{ paddingTop: 12 }}>
                 <div className="row" style={{ flexWrap: 'wrap' }}>
                   {cur.canApply && <button className="btn btn-primary" disabled={busy} onClick={() => decide([cur.key], 'apply')}>Apply suggestion and accept</button>}
                   <button className={cur.canApply ? 'btn' : 'btn btn-primary'} disabled={busy} onClick={() => decide([cur.key], 'accept')}>Accept as entered</button>

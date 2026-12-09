@@ -7,8 +7,9 @@ export default function BreakTimes({ list = [], empty = 'No breaks taken.' }) {
         Breaks taken{list.length ? ` · ${own.length} ${own.length === 1 ? 'break' : 'breaks'} taken by the operator` : ''}
       </div>
       {list.length === 0 ? <div className="muted small">{empty}</div> : (
+        <div className="table-scroll">
         <table className="table table-compact">
-          <thead><tr><th>#</th><th>Type</th><th>Started</th><th>Ended</th><th className="r">Length</th></tr></thead>
+          <thead><tr><th>S.No</th><th>Type</th><th>Started</th><th>Ended</th><th className="r">Length</th></tr></thead>
           <tbody>
             {list.map((b, i) => (
               <tr key={i}>
@@ -21,6 +22,7 @@ export default function BreakTimes({ list = [], empty = 'No breaks taken.' }) {
             ))}
           </tbody>
         </table>
+        </div>
       )}
     </div>
   );

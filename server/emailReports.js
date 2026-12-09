@@ -392,9 +392,7 @@ async function sendSchedule(s, date, { kind, user } = {}) {
 <div style="margin:22px 0 0">
   <div style="font-size:15px;font-weight:700;color:#111">${esc(r.title)}</div>
   <div style="font-size:12px;color:#666">${esc(r.question)} · ${esc(r.periodLabel)}</div>
-  ${tableHtml(r)}
-  ${(r.notes || []).length ? `<div style="font-size:11px;color:#777;margin-top:6px">${r.notes.map(esc).join('<br>')}</div>` : ''}
-</div>`).join('') : '';
+  ${tableHtml(r)}</div>`).join('') : '';
   const fmtNames = s.formats.map((f) => FORMATS.find((x) => x.key === f)?.label).filter(Boolean).join(', ');
   const html = `<!doctype html><html><body style="margin:0;padding:0;background:#f5f5f5">
 <div style="max-width:900px;margin:0 auto;padding:20px;font-family:'Segoe UI',Arial,sans-serif;color:#1b1b1b">

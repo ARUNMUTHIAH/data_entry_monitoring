@@ -130,7 +130,7 @@ export default function MyAttendance() {
                   <td>{d.login || <span className="muted">—</span>}</td>
                   <td>
                     {d.logout
-                      ? <>{d.logout}{d.leftEarly && <span className="small" style={{ color: 'var(--red)' }}> · left early</span>}</>
+                      ? <>{d.logout}{d.leftEarly && <span className="small" style={{ color: 'var(--red)' }}> · left early{d.earlyMinutes ? ` by ${d.earlyMinutes >= 60 ? `${Math.floor(d.earlyMinutes / 60)} h ${String(d.earlyMinutes % 60).padStart(2, '0')} m` : `${d.earlyMinutes} min`}` : ''}</span>}</>
                       : <span className="muted">{d.onShift ? 'Still on shift' : '—'}</span>}
                   </td>
                   <td>{d.inOffice || <span className="muted">—</span>}{d.onShift && <div className="tiny muted">until now</div>}</td>

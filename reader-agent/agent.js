@@ -15,17 +15,25 @@
 //
 // Start: node reader-agent/agent.js   (or npm run reader). Port: READER_AGENT_PORT.
 import http from 'node:http';
+import fs from 'node:fs';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { encodeItemId, decodeItemId, TAGGING_WRITE_BYTES } from './sdk/itemId.mjs';
 
-const VERSION = '1.3.1';
+const VERSION = '1.4.0';
 const COUNTRY = process.env.ITEM_COUNTRY_CODE || 'IN';
 const LIBRARY = process.env.ITEM_LIBRARY_CODE || '2CQR';
 const PORT = Number(process.env.READER_AGENT_PORT || 47800);
 const here = path.dirname(fileURLToPath(import.meta.url));
-const log = (...a) => console.log(new Date().toLocaleTimeString(), ...a);
+// Started hidden by the Windows setup (install.ps1) there is no window: lines go to agent.log next to this file (kept small)
+const LOG_FILE = process.env.READER_AGENT_HIDDEN ? path.join(here, 'agent.log') : null;
+if (LOG_FILE) { try { if (fs.statSync(LOG_FILE).size > 512 * 1024) fs.writeFileSync(LOG_FILE, ''); } catch { /* no log yet */ } }
+const log = (...a) => {
+  const line = [new Date().toLocaleString(), ...a].join(' ');
+  if (LOG_FILE) { try { fs.appendFileSync(LOG_FILE, `${line}
+`); } catch { /* ignore */ } } else console.log(line);
+};
 
 const state = {
   readers: [],          // names of the connected readers
@@ -233,6 +241,8 @@ const server = http.createServer((req, res) => {
       res.end(JSON.stringify(r));
     });
   } else if (url.pathname === '/events') {
+    // A few tabs of the app need one stream each; many more means something is misbehaving
+    if (clients.size >= 20) { res.writeHead(429, { 'Content-Type': 'application/json' }); res.end(JSON.stringify({ error: 'Too many open connections. Close some tabs of the app.' })); return; }
     res.writeHead(200, { 'Content-Type': 'text/event-stream', Connection: 'keep-alive' });
     res.write(`retry: 2000\nevent: status\ndata: ${JSON.stringify(status())}\n\n`);
     clients.add(res);
@@ -252,7 +262,11 @@ server.on('error', async (e) => {
   if (tries++ === 0) {
     try {
       const other = await (await fetch(`http://127.0.0.1:${PORT}/status`)).json();
-      if (other.agent === '2cqr-reader-agent' && other.pid) {
+      if (other.agent === '2cqr-reader-agent' && other.version === VERSION) {
+        // The same agent already runs (e.g. started with Windows): nothing to do, the page already uses it
+        log(`Reader agent ${VERSION} is already running (pid ${other.pid}). This copy stops.`);
+        process.exit(0);
+      } else if (other.agent === '2cqr-reader-agent' && other.pid) {
         log(`Reader agent ${other.version} is already running (pid ${other.pid}). Replacing it with ${VERSION}.`);
         try { process.kill(other.pid); } catch { /* it may have stopped already */ }
       } else if (other.agent === '2cqr-reader-agent') {

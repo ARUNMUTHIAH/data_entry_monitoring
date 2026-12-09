@@ -21,11 +21,23 @@ export async function openLibraryCover(isbn13) {
 
 async function download(url) {
   if (!okHost(url)) throw bad('That book image cannot be used. Upload a photo of the cover instead.');
-  let res;
-  try { res = await fetch(url, { redirect: 'follow', signal: AbortSignal.timeout(10000), headers: { 'User-Agent': 'LibraryDataEntry/1.0 (book cataloguing)' } }); } catch { throw bad('The book image could not be downloaded. Save again, or upload a photo of the cover.'); }
-  if (!res.ok || !okHost(res.url)) throw bad('The book image could not be downloaded. Save again, or upload a photo of the cover.');
+  const failed = () => bad('The book image could not be downloaded. Save again, or upload a photo of the cover.');
+  // Redirects are followed one at a time, and every address on the way must be one of the cover sites: a cover site
+  // that redirects elsewhere (e.g. to an address inside this network) is never fetched
+  let res; let at = url;
+  const signal = AbortSignal.timeout(10000);
+  for (let hop = 0; ; hop++) {
+    try { res = await fetch(at, { redirect: 'manual', signal, headers: { 'User-Agent': 'LibraryDataEntry/1.0 (book cataloguing)' } }); } catch { throw failed(); }
+    if (res.status < 300 || res.status > 399) break;
+    const next = res.headers.get('location');
+    if (!next || hop >= 5) throw failed();
+    try { at = new URL(next, at).href; } catch { throw failed(); }
+    if (!okHost(at)) throw failed();
+  }
+  if (!res.ok) throw failed();
   const type = String(res.headers.get('content-type') || '').split(';')[0].trim().toLowerCase();
   if (!IMAGE_TYPES[type]) throw bad('The book image found is not a photo. Upload a photo of the cover instead.');
+  if (Number(res.headers.get('content-length')) > IMAGE_MAX) throw bad('The book image found is too large. Upload a photo of the cover instead.');
   const buf = Buffer.from(await res.arrayBuffer());
   if (!buf.length || buf.length > IMAGE_MAX) throw bad('The book image found is too large. Upload a photo of the cover instead.');
   if (!contentMatches(buf, type)) throw bad('The book image found is not a photo. Upload a photo of the cover instead.');

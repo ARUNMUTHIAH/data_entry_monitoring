@@ -1,12 +1,13 @@
-// Database backups: a complete copy of every table (and view) as a compressed SQL file (.sql.gz), written by the
-// app itself (no mysqldump needed). Made by the admin ("Back up now") or automatically on a schedule
+// Database backups: a complete copy of every table (and view) as a plain MySQL dump file (.sql, the format
+// mysqldump writes), made by the app itself (no mysqldump needed). Made by the admin ("Back up now") or automatically on a schedule
 // (Settings > Backups). Files are kept in the folder chosen there (default server/storage/backups, or BACKUP_DIR); automatic ones beyond the number
 // to keep are removed, the oldest first. Manual backups are kept until the admin deletes them.
 //
-// Restore (by a technician): gunzip -c backup-….sql.gz | mysql -h <host> -u <user> -p <database>
+// Restore (by a technician): mysql -h <host> -u <user> -p <database> < backup-….sql
+// Backups made before .sql files were compressed (.sql.gz): gunzip -c backup-….sql.gz | mysql …
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import zlib from 'node:zlib';
 import { once } from 'node:events';
 import { fileURLToPath } from 'node:url';
 import { db } from './db.js';
@@ -17,7 +18,10 @@ const here = path.dirname(fileURLToPath(import.meta.url));
 export const DEFAULT_BACKUP_DIR = path.resolve(process.env.BACKUP_DIR || path.join(here, 'storage', 'backups'));
 /** The folder backups are saved in: the one chosen in Settings > Backups, or the default. */
 export const backupDir = () => (appSetting('backup').folder ? path.resolve(appSetting('backup').folder) : DEFAULT_BACKUP_DIR);
-const NAME = /^backup-(\d{4}-\d{2}-\d{2})_(\d{2})-(\d{2})-(\d{2})-(manual|auto)\.sql\.gz$/;
+// .sql files; older compressed .sql.gz backups are still listed. New names end with a random part, so a backup's address cannot be guessed; older names without it are still listed
+const NAME = /^backup-(\d{4}-\d{2}-\d{2})_(\d{2})-(\d{2})-(\d{2})-(manual|auto)(?:-[a-f0-9]{12})?\.sql(?:\.gz)?$/;
+// The folder this app's web pages are served from: a backup there could be downloaded by anyone
+const WEB_DIST = path.resolve(here, '..', 'client', 'dist');
 const WEEKDAYS = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
 const bad = (msg, status = 400) => Object.assign(new Error(msg), { status });
 
@@ -36,22 +40,34 @@ function sqlValue(conn, v) {
 
 async function writeDump(file) {
   const conn = await db().getConnection();
-  const gz = zlib.createGzip({ level: 6 });
-  const out = fs.createWriteStream(file);
-  gz.pipe(out);
-  const write = async (text) => { if (!gz.write(text)) await once(gz, 'drain'); };
+  // Readable by the server's own user only: the dump holds every login's password hash and all personal data
+  const out = fs.createWriteStream(file, { mode: 0o600, encoding: 'utf8' });
+  const write = async (text) => { if (!out.write(text)) await once(out, 'drain'); };
   let tables = 0; let rows = 0;
   try {
-    const [[{ name }]] = await conn.query('SELECT DATABASE() name');
-    await write(`-- 2CQR Data Entry Monitor backup of database ${name}\n-- Made ${new Date().toISOString()} (UTC). Restore: gunzip -c <file> | mysql -u <user> -p <database>\n`
-      + 'SET NAMES utf8mb4;\nSET FOREIGN_KEY_CHECKS = 0;\nSET UNIQUE_CHECKS = 0;\nSET time_zone = \'+00:00\';\nSET SQL_MODE = \'NO_AUTO_VALUE_ON_ZERO\';\n\n');
+    const [[{ name, version }]] = await conn.query('SELECT DATABASE() name, VERSION() version');
+    // The same header and session settings mysqldump writes, so the file loads in mysql, MySQL Workbench or phpMyAdmin
+    await write(`-- MySQL dump made by 2CQR Data Entry Monitor\n--\n-- Host: ${conn.connection.config?.host || 'localhost'}    Database: ${name}\n`
+      + `-- ------------------------------------------------------\n-- Server version\t${version}\n-- Made ${new Date().toISOString()} (UTC)\n`
+      + '-- Restore: mysql -u <user> -p <database> < <file>\n\n'
+      + '/*!40101 SET @OLD_CHARACTER_SET_CLIENT=@@CHARACTER_SET_CLIENT */;\n'
+      + '/*!40101 SET @OLD_CHARACTER_SET_RESULTS=@@CHARACTER_SET_RESULTS */;\n'
+      + '/*!40101 SET @OLD_COLLATION_CONNECTION=@@COLLATION_CONNECTION */;\n'
+      + '/*!50503 SET NAMES utf8mb4 */;\n'
+      + '/*!40103 SET @OLD_TIME_ZONE=@@TIME_ZONE */;\n'
+      + "/*!40103 SET TIME_ZONE='+00:00' */;\n"
+      + '/*!40014 SET @OLD_UNIQUE_CHECKS=@@UNIQUE_CHECKS, UNIQUE_CHECKS=0 */;\n'
+      + '/*!40014 SET @OLD_FOREIGN_KEY_CHECKS=@@FOREIGN_KEY_CHECKS, FOREIGN_KEY_CHECKS=0 */;\n'
+      + "/*!40101 SET @OLD_SQL_MODE=@@SQL_MODE, SQL_MODE='NO_AUTO_VALUE_ON_ZERO' */;\n"
+      + '/*!40111 SET @OLD_SQL_NOTES=@@SQL_NOTES, SQL_NOTES=0 */;\n\n');
     const [list] = await conn.query('SHOW FULL TABLES');
     const key = Object.keys(list[0] || {}).find((k) => k.startsWith('Tables_in_'));
     const baseTables = list.filter((t) => t.Table_type === 'BASE TABLE').map((t) => t[key]);
     const views = list.filter((t) => t.Table_type === 'VIEW').map((t) => t[key]);
     for (const t of baseTables) {
       const [[c]] = await conn.query(`SHOW CREATE TABLE ${ident(t)}`);
-      await write(`-- Table ${t}\nDROP TABLE IF EXISTS ${ident(t)};\n${c['Create Table']};\n`);
+      await write(`--\n-- Table structure for table ${ident(t)}\n--\n\nDROP TABLE IF EXISTS ${ident(t)};\n/*!40101 SET @saved_cs_client = @@character_set_client */;\n/*!50503 SET character_set_client = utf8mb4 */;\n${c['Create Table']};\n/*!40101 SET character_set_client = @saved_cs_client */;\n\n`
+        + `--\n-- Dumping data for table ${ident(t)}\n--\n\nLOCK TABLES ${ident(t)} WRITE;\n/*!40000 ALTER TABLE ${ident(t)} DISABLE KEYS */;\n`);
       // Columns the database computes itself (generated) cannot be inserted; the column list keeps the rest in order
       const [colRows] = await conn.query(
         "SELECT COLUMN_NAME c FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ? AND EXTRA NOT LIKE '%GENERATED%' ORDER BY ORDINAL_POSITION", [t]);
@@ -70,21 +86,29 @@ async function writeDump(file) {
         if (size > 1024 * 1024 || batch.length >= 500) await flush();
       }
       await flush();
-      await write('\n');
+      await write(`/*!40000 ALTER TABLE ${ident(t)} ENABLE KEYS */;\nUNLOCK TABLES;\n\n`);
       tables += 1;
     }
     for (const v of views) {
       const [[c]] = await conn.query(`SHOW CREATE VIEW ${ident(v)}`);
       // Without DEFINER, so the view can be made again by any user that restores the backup
       const sql = String(c['Create View']).replace(/\sDEFINER=`[^`]*`@`[^`]*`/, '').replace(/^CREATE\s/, 'CREATE OR REPLACE ');
-      await write(`-- View ${v}\nDROP TABLE IF EXISTS ${ident(v)};\n${sql};\n\n`);
+      await write(`--\n-- View ${ident(v)}\n--\n\nDROP TABLE IF EXISTS ${ident(v)};\n${sql};\n\n`);
     }
-    await write('SET FOREIGN_KEY_CHECKS = 1;\nSET UNIQUE_CHECKS = 1;\n-- End of backup\n');
-    gz.end();
+    await write('/*!40103 SET TIME_ZONE=@OLD_TIME_ZONE */;\n'
+      + '/*!40101 SET SQL_MODE=@OLD_SQL_MODE */;\n'
+      + '/*!40014 SET FOREIGN_KEY_CHECKS=@OLD_FOREIGN_KEY_CHECKS */;\n'
+      + '/*!40014 SET UNIQUE_CHECKS=@OLD_UNIQUE_CHECKS */;\n'
+      + '/*!40101 SET CHARACTER_SET_CLIENT=@OLD_CHARACTER_SET_CLIENT */;\n'
+      + '/*!40101 SET CHARACTER_SET_RESULTS=@OLD_CHARACTER_SET_RESULTS */;\n'
+      + '/*!40101 SET COLLATION_CONNECTION=@OLD_COLLATION_CONNECTION */;\n'
+      + '/*!40111 SET SQL_NOTES=@OLD_SQL_NOTES */;\n\n'
+      + `-- Dump completed on ${new Date().toISOString()}\n`);
+    out.end();
     await once(out, 'finish');
     return { tables, views: views.length, rows };
   } catch (e) {
-    gz.destroy(); out.destroy();
+    out.destroy();
     throw e;
   } finally { conn.release(); }
 }
@@ -100,8 +124,8 @@ export async function runBackup(kind, user) {
   if (running) throw bad('A backup is already being made. Wait for it to finish.', 409);
   running = { kind, by: user?.name || 'Automatic', startedAt: new Date().toISOString() };
   const BACKUP_DIR = backupDir();
-  fs.mkdirSync(BACKUP_DIR, { recursive: true });
-  const name = `backup-${stamp()}-${kind}.sql.gz`;
+  fs.mkdirSync(BACKUP_DIR, { recursive: true, mode: 0o700 });
+  const name = `backup-${stamp()}-${kind}-${crypto.randomBytes(6).toString('hex')}.sql`;
   const tmp = path.join(BACKUP_DIR, `${name}.part`);
   const t0 = Date.now();
   try {
@@ -217,6 +241,18 @@ export function backupOverview() {
 function checkFolder(raw) {
   if (!path.isAbsolute(raw)) throw bad('Backup folder: give the full path on the server, e.g. D:\\Backups.');
   const dir = path.resolve(raw);
+  // Not in a system folder: the server may run with full rights (e.g. as root), so "it can be written" is not enough
+  const low = dir.replace(/\\/g, '/').toLowerCase();
+  const SYSTEM = ['/root', '/etc', '/proc', '/sys', '/dev', '/bin', '/sbin', '/usr', '/lib', '/lib64', '/boot', '/run', '/var/lib', '/var/run', 'c:/windows', 'c:/program files', 'c:/program files (x86)', 'c:/programdata'];
+  if (low === '/' || /^[a-z]:\/?$/.test(low) || SYSTEM.some((x) => low === x || low.startsWith(`${x}/`))) {
+    throw bad(`Backup folder: ${dir} is a system folder. Choose a folder for data, e.g. /var/backups/dataentry or D:\\Backups.`);
+  }
+  // Not where a web server shows files to the public (this app's pages, or a common web root)
+  const web = WEB_DIST.replace(/\\/g, '/').toLowerCase();
+  const PUBLIC = [web, '/var/www/html/dataentry_frontend', 'c:/inetpub/wwwroot', '/usr/share/nginx/html'];
+  if (PUBLIC.some((x) => low === x || low.startsWith(`${x}/`)) || /(^|\/)(dist|public|public_html|htdocs|wwwroot)(\/|$)/.test(low)) {
+    throw bad(`Backup folder: ${dir} looks like a folder a web site is served from, where anyone could download it. Choose a private folder, e.g. /var/backups/dataentry or D:\\Backups.`);
+  }
   try {
     fs.mkdirSync(dir, { recursive: true });
     const test = path.join(dir, `.write-test-${process.pid}`);

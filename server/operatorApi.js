@@ -1,10 +1,12 @@
 // Operator side: login screen facts, My day, breaks, end of shift, sent back to me. All from MySQL.
 import { db, rowToRecord } from './db.js';
-import { getProject, projectCounts, todayAttendance, toggleBreak, endShift, segmentsOf, totals, recordActivity, ensureShiftToday, overtimeOf, isWorkDay, breakList } from './shift.js';
+import { getProject, projectCounts, todayAttendance, toggleBreak, endShift, segmentsOf, totals, recordActivity, ensureShiftToday, overtimeOf, isWorkDay, breakList, earlyMinutes } from './shift.js';
+import { payDue } from './pay.js';
 import { localDate, timeLabel, dayLabel, hourDec, decLabel, dur, sqlLocalDate, sqlLocalHour, timeToDec, addDays, weekdayOf } from './time.js';
 import { FLAG_LABEL } from './workflow.js';
 import { noteReader } from './readers.js';
 import { endSession } from './auth.js';
+import { sendBackEditable } from '../shared/sendBack.js';
 
 /** Minutes as text: under an hour "45 min", else "1 h 04 m". */
 const hm = (min) => { const m = Math.max(0, Math.round(min || 0)); return m < 60 ? `${m} min` : `${Math.floor(m / 60)} h ${String(m % 60).padStart(2, '0')} m`; };
@@ -88,11 +90,34 @@ export async function myDay(code) {
       late: att?.late_minutes ? `${hm(att.late_minutes)} late` : 'on time',
       logout: timeLabel(new Date()),
       shiftEnds: sh ? `shift ends ${decLabel(sh.endDec)}` : '',
+      // Ending now, before the shift end: by how much (a day off has no end)
+      leftEarlyBy: (() => {
+        if (!sh || !isWorkDay(project, today)) return '';
+        const m = Math.round((sh.endDec - nowH) * 60);
+        return m > 0 ? hm(m) : '';
+      })(),
       entering: dur(t.entering), breaks: `breaks ${hm(t.break / 60)}`,
       saved, target, rft, goal: project.targets.rft,
-      earned: `₹${Math.round(Number(acc.n || 0) * project.rate).toLocaleString('en-IN')}`, acceptedSoFar: Number(acc.n || 0),
+      acceptedSoFar: Number(acc.n || 0), // earned today: GET /operator/:id/earned-today (worked out on the pay terms)
       stillBack: Number(sb.n || 0),
     },
+  };
+}
+
+/**
+ * Earned today, on the operator's own pay terms (the same sums as Contractor payment): earned up to today minus
+ * earned up to yesterday. Asked for by the End shift summary only (it reads the whole pay sheet).
+ */
+export async function earnedToday(code) {
+  const today = localDate();
+  const [upToday, upYesterday] = await Promise.all([payDue(today), payDue(addDays(today, -1))]);
+  const mine = (d) => d.groups.flatMap((g) => g.rows).find((r) => r.id === code);
+  const t2 = mine(upToday); const y2 = mine(upYesterday);
+  if (!t2?.payType) return { earned: '—', note: t2?.basis?.engagement === 'staff' ? 'on payroll' : 'pay terms not set' };
+  const v = Math.max(0, Math.round(((t2.earned || 0) - (y2?.payType === t2.payType ? y2.earned || 0 : 0)) * 100) / 100);
+  return {
+    earned: `₹${v.toLocaleString('en-IN', { maximumFractionDigits: 2 })}`,
+    note: t2.payType === 'per_book' ? `books accepted today × ${t2.basis.terms.label.replace('per book', 'a book')}` : t2.payType === 'project' ? 'paid as one project amount' : t2.basis.terms.label,
   };
 }
 
@@ -111,6 +136,20 @@ export async function loginInfo() {
   };
 }
 
+const parseObj = (v) => (typeof v === 'string' ? JSON.parse(v || '{}') : (v || {}));
+
+/**
+ * The fields the operator may change on a record that is sent back: the ones the reviewer questioned
+ * (and those that follow from them). null = every field (nothing particular questioned, or not sent back).
+ */
+export async function sentBackEditable(bookId) {
+  const [rows] = await db().query(
+    `SELECT s.original_values, f.field_key FROM send_backs s LEFT JOIN book_flags f ON f.id = s.flag_id
+     WHERE s.book_id = ? AND s.status = 'waiting' ORDER BY s.id DESC LIMIT 1`, [bookId]);
+  if (!rows.length) return null;
+  return sendBackEditable([rows[0].field_key, ...Object.keys(parseObj(rows[0].original_values))]);
+}
+
 /** Sent back to me: each record with the reviewer's note and the values that were questioned. */
 export async function sentBackList(code) {
   const [rows] = await db().query(
@@ -125,7 +164,9 @@ export async function sentBackList(code) {
       flag: FLAG_LABEL[r.flag_type] || 'Sent back', field: r.field_key || null,
       savedAt: timeLabel(r.created_at), savedDate: localDate(r.created_at), shelf: rec.fields.callNumber || '',
       note: { from: r.sender, initials: r.sender_initials || '', time: timeLabel(r.sent_at), text: r.note },
-      original: typeof r.original_values === 'string' ? JSON.parse(r.original_values || '{}') : (r.original_values || {}),
+      original: parseObj(r.original_values),
+      // Only the questioned fields can be changed (null = all)
+      editable: sendBackEditable([r.field_key, ...Object.keys(parseObj(r.original_values))]),
       fields: rec.fields, rfid: rec.rfid,
     };
   });
@@ -225,10 +266,11 @@ export async function myAttendance(code, { from, to } = {}) {
       date: d, weekday: wd, status,
       login: a?.login_at ? timeLabel(a.login_at) : '', logout: a?.logout_at ? timeLabel(a.logout_at) : '',
       onShift: !!(a?.login_at && !a.logout_at && d === today),
-      lateMinutes: a?.late_minutes || 0, leftEarly: !!a?.left_early,
+      lateMinutes: a?.late_minutes || 0, leftEarly: !!a?.left_early, earlyMinutes: earlyMinutes(project, a ? { ...a, work_date: d } : null),
       entering: a?.login_at ? dur(t.entering) : '', overtime: ot >= 60 ? dur(ot) : '', breakMin: Math.round(t.break / 60),
-      // Time logged in (from the shift start) = working + break, so they add up on screen
-      inOffice: a?.login_at ? dur(t.entering + t.break) : '',
+      // Time logged in (from the shift start) = working + break. Made from the rounded minutes shown, so
+      // "working 9 min + break 1 min" always reads as "10 min logged in" (not 9 from rounding the total)
+      inOffice: a?.login_at ? dur(Math.round(t.entering / 60) * 60 + Math.round(t.break / 60) * 60) : '',
       saved: saved[d] || 0,
       // Each break that day with its times
       breaks: a?.login_at ? breakList(a.segs) : [],
@@ -271,6 +313,7 @@ export function registerOperatorRoutes(app, { wrap }) {
     noteReader(req.params.id, req.body?.reader); // RFID reader on the operator's PC, for the Live floor
     res.json(await recordActivity(req.params.id, req.body?.idleSeconds));
   }));
+  app.get('/api/operator/:id/earned-today', wrap(async (req, res) => res.json(await earnedToday(req.params.id))));
   app.post('/api/operator/:id/end-shift', wrap(async (req, res) => {
     await endShift(req.params.id, await getProject(), req.body?.note);
     // The login ends here too, so the screen goes straight to the login page (no second call to /auth/logout,

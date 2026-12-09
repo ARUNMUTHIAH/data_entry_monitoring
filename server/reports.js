@@ -3,8 +3,8 @@
 //
 // Column types: text | int | hours (seconds) | money | pct | time
 import { db } from './db.js';
-import { getProject, projectDays } from './shift.js';
-import { localDate, hourDec, decLabel, shortDay, dayMonth, sqlLocalDate, daysBetween } from './time.js';
+import { getProject, projectDays, earlyMinutes, sessionsOf, shiftTimes, idleNowSql, IDLE_AFTER_MIN } from './shift.js';
+import { localDate, hourDec, decLabel, shortDay, dayMonth, sqlLocalDate, daysBetween, timeLabel } from './time.js';
 import { BASIS_COLS, BASIS_JOIN, basisOf, payDue } from './pay.js';
 import { FLAG_LABEL } from './workflow.js';
 import { csvCell } from './security.js';
@@ -17,11 +17,12 @@ const ACCEPTED = "('accepted','exported','loaded')";
 const pct = (a, b) => (b ? Math.round((1000 * a) / b) / 10 : null);
 
 export const REPORTS = [
-  { key: 'work', title: 'Work done by operator', question: 'Who did how much work, and how well?' },
+  { key: 'work', perPerson: true, title: 'Work done by operator', question: 'Who did how much work, and how well?' },
   { key: 'daily', title: 'Day by day', question: 'How much was done each day, and was the target met?' },
-  { key: 'attendance', title: 'Attendance', question: 'Who came, who was late or absent, and the real working hours.' },
-  { key: 'quality', title: 'Quality and review', question: 'Which mistakes each operator makes, and how many records were sent back.' },
-  { key: 'payment', title: 'Payment', question: 'What each person earned, what was paid, and what is still due.' },
+  { key: 'attendance', perPerson: true, title: 'Attendance', question: 'Who came, who was late or absent, and the real working hours.' },
+  { key: 'logins', perPerson: true, title: 'Logins and logouts', question: 'When each person logged in and out each day, and who left early.' },
+  { key: 'quality', perPerson: true, title: 'Quality and review', question: 'Which mistakes each operator makes, and how many records were sent back.' },
+  { key: 'payment', perPerson: true, title: 'Payment', question: 'What each person earned, what was paid, and what is still due.' },
   { key: 'contractor', title: 'By contractor', question: 'The work and the money, added up for each contractor.' },
 ];
 
@@ -35,18 +36,19 @@ function period(from, to) {
   return { from: f, to: t, label: f === t ? shortDay(`${f}T12:00:00Z`) : `${dayMonth(`${f}T12:00:00Z`)} to ${dayMonth(`${t}T12:00:00Z`)} ${t.slice(0, 4)}` };
 }
 
-const operators = () => q(`SELECT u.code id, u.full_name name, u.status, o.daily_target, o.joined_on, ${BASIS_COLS}
-  FROM users u JOIN operators o ON o.user_code = u.code ${BASIS_JOIN} WHERE u.role = 'operator' ORDER BY u.full_name`);
+/** Operators (only P.op when a report is for one person). */
+const operators = (P) => q(`SELECT u.code id, u.full_name name, u.status, o.daily_target, o.joined_on, ${BASIS_COLS}
+  FROM users u JOIN operators o ON o.user_code = u.code ${BASIS_JOIN} WHERE u.role = 'operator'${P?.op ? ' AND u.code = ?' : ''} ORDER BY u.full_name`, P?.op ? [P.op] : []);
 
 /** One row per operator per day worked: times from the day's segments (up to the minute). */
-const workDays = (f, t) => q(
+const workDays = (f, t, op) => q(
   `SELECT a.operator_code id, a.work_date d, a.login_at, a.logout_at, a.late_minutes, a.left_early, a.end_note,
           COALESCE(SUM(CASE WHEN s.kind = 'entering' THEN TIMESTAMPDIFF(SECOND, s.started_at, COALESCE(s.ended_at, UTC_TIMESTAMP())) END), 0) work,
           COALESCE(SUM(CASE WHEN s.kind IN ('break','lunch','idle') THEN TIMESTAMPDIFF(SECOND, s.started_at, COALESCE(s.ended_at, UTC_TIMESTAMP())) END), 0) brk,
-          0 idle
+          ${idleNowSql('a')} idle
    FROM attendance_days a LEFT JOIN activity_segments s ON s.attendance_id = a.id
-   WHERE a.work_date BETWEEN ? AND ? AND a.login_at IS NOT NULL AND a.status = 'present'
-   GROUP BY a.id`, [f, t]);
+   WHERE a.work_date BETWEEN ? AND ? AND a.login_at IS NOT NULL AND a.status = 'present'${op ? ' AND a.operator_code = ?' : ''}
+   GROUP BY a.id`, op ? [f, t, op] : [f, t]);
 
 /** Books entered in the period, per operator (and how many of them are accepted now). */
 const booksBy = (f, t, group) => q(
@@ -60,7 +62,7 @@ const listed = (ops, ...active) => ops.filter((o) => o.status !== 'disabled' || 
 
 /* ===================================================================== The reports */
 async function work(P) {
-  const [ops, days, books] = await Promise.all([operators(), workDays(P.from, P.to), booksBy(P.from, P.to, 'operator_id')]);
+  const [ops, days, books] = await Promise.all([operators(P), workDays(P.from, P.to, P.op), booksBy(P.from, P.to, 'operator_id')]);
   const b = keyBy(books);
   const byOp = {};
   for (const d of days) (byOp[d.id] ||= []).push(d);
@@ -84,10 +86,6 @@ async function work(P) {
       { key: 'rft', label: 'Error-free %', type: 'pct', good: 95 }, { key: 'perHour', label: 'Speed (books / hour)', type: 'dec' },
     ],
     rows, total: T,
-    notes: ['Employment type = how the person works with us (through a contractor, office referral, own contract or company staff).',
-      'Active work hours = time actually spent entering books. Breaks are not counted.',
-      'Approved by reviewer = books entered in this period that the reviewer has accepted. Books with errors = books a check flagged when saved.',
-      'Error-free % = share of books saved with no error at all (goal 95%). Speed = books entered for each active work hour.'],
   };
 }
 
@@ -119,13 +117,13 @@ async function daily(P) {
       { key: 'target', label: 'Target', type: 'int' }, { key: 'met', label: 'Target met?' },
     ],
     rows, total: T,
-    notes: [`Target = the daily target of each operator who worked that day (${p.targets.daily} a day unless set for the person). Newest day first.`],
   };
 }
 
 async function attendance(P) {
   const p = await getProject();
-  const [ops, days] = await Promise.all([operators(), workDays(P.from, P.to)]);
+  const [ops, days] = await Promise.all([operators(P), workDays(P.from, P.to, P.op)]);
+  const sessions = await sessionsOf(ops.map((o) => o.id), P.from, P.to);
   const byOp = {};
   for (const d of days) (byOp[d.id] ||= []).push(d);
   const working = projectDays(p, P.to).filter((d) => d.date >= P.from && !d.off).map((d) => d.date);
@@ -135,69 +133,172 @@ async function attendance(P) {
     const due = working.filter((d) => d >= joined).length; // working days since the person joined
     const present = new Set(mine.map((d) => d.d)).size;
     const logins = mine.map((d) => hourDec(d.login_at));
+    const logouts = mine.filter((d) => d.logout_at).map((d) => hourDec(d.logout_at));
+    const early = mine.map((d) => earlyMinutes(p, { ...d, work_date: d.d }));
     return {
       name: o.name, workingDays: due, present, absent: Math.max(0, due - mine.filter((d) => working.includes(d.d)).length),
       late: mine.filter((d) => d.late_minutes > 0).length, lateMin: sumOf(mine, 'late_minutes'),
       avgLogin: logins.length ? decLabel(logins.reduce((a, h) => a + h, 0) / logins.length) : '—',
-      leftEarly: mine.filter((d) => d.left_early).length, noLogout: mine.filter((d) => /^No logout/.test(d.end_note || '')).length,
+      avgLogout: logouts.length ? decLabel(logouts.reduce((a, h) => a + h, 0) / logouts.length) : '—',
+      leftEarly: mine.filter((d) => d.left_early).length, earlyMin: early.reduce((a, m) => a + m, 0),
+      noLogout: mine.filter((d) => /^No logout/.test(d.end_note || '')).length,
+      ...(() => { // logged out in the middle of a day and came back
+        const g = mine.map((d) => betweenLogouts(sessions[`${o.id}|${d.d}`] || []));
+        return { outs: g.reduce((a, x) => a + x.count, 0), outDays: g.filter((x) => x.count).length, outSec: g.reduce((a, x) => a + x.sec, 0) };
+      })(),
       work: sumOf(mine, 'work'), brk: sumOf(mine, 'brk'), idle: sumOf(mine, 'idle'),
       _tone: due && present / due < 0.8 ? 'red' : '',
     };
   });
   const T = { name: 'Total' };
-  for (const k of ['workingDays', 'present', 'absent', 'late', 'lateMin', 'leftEarly', 'noLogout', 'work', 'brk', 'idle']) T[k] = sumOf(rows, k);
-  T.avgLogin = '';
+  for (const k of ['workingDays', 'present', 'absent', 'late', 'lateMin', 'leftEarly', 'earlyMin', 'noLogout', 'outs', 'outDays', 'outSec', 'work', 'brk', 'idle']) T[k] = sumOf(rows, k);
+  T.avgLogin = ''; T.avgLogout = '';
   return {
     columns: [
       { key: 'name', label: 'Operator' }, { key: 'workingDays', label: 'Working days', type: 'int' }, { key: 'present', label: 'Present', type: 'int' },
       { key: 'absent', label: 'Absent', type: 'int', warn: true }, { key: 'late', label: 'Late days', type: 'int', warn: true }, { key: 'lateMin', label: 'Late minutes', type: 'int' },
-      { key: 'avgLogin', label: 'Average login', type: 'time' }, { key: 'leftEarly', label: 'Left early', type: 'int', warn: true }, { key: 'noLogout', label: 'No logout', type: 'int', warn: true },
+      { key: 'avgLogin', label: 'Average login', type: 'time' }, { key: 'avgLogout', label: 'Average logout', type: 'time' },
+      { key: 'leftEarly', label: 'Left early (days)', type: 'int', warn: true }, { key: 'earlyMin', label: 'Left early (minutes)', type: 'int', warn: true },
+      { key: 'noLogout', label: 'No logout', type: 'int', warn: true },
+      { key: 'outs', label: 'Logged out during the day (times)', type: 'int', warn: true },
+      { key: 'outDays', label: 'Days with a logout during the day', type: 'int', warn: true },
+      { key: 'outSec', label: 'Time logged out during the day', type: 'hours', warn: true },
       { key: 'work', label: 'Working hours', type: 'hours' }, { key: 'brk', label: 'Break', type: 'hours' },
+      { key: 'idle', label: IDLE_LABEL, type: 'hours', warn: true },
     ],
     rows, total: T,
-    notes: ['Working days = shift days in the period from the day the person joined (days off are not counted). Red = present on less than 80% of them.',
-      '"No logout" = the day was closed by the system at the last activity.'],
+  };
+}
+
+const IDLE_LABEL = `Idle (no keyboard / mouse for ${IDLE_AFTER_MIN}+ min)`;
+
+/**
+ * Logouts in the middle of a day (logged out, then logged in again later the same day): how many, the time between
+ * each logout and the next login, and the time of the first one. The last logout of the day is not counted here
+ * (it is "Last logout" / "Left early").
+ */
+function betweenLogouts(list) {
+  let count = 0; let sec = 0; let first = '';
+  for (let i = 0; i < list.length - 1; i += 1) {
+    const out = list[i].out;
+    if (!out) continue; // no logout recorded before the next login
+    count += 1;
+    if (!first) first = timeLabel(out);
+    sec += Math.max(0, (new Date(list[i + 1].in) - new Date(out)) / 1000);
+  }
+  return { count, sec: Math.round(sec), first };
+}
+
+/** One line per operator per day: each login and logout, late and early minutes, working time. */
+async function logins(P) {
+  const p = await getProject();
+  const [ops, days] = await Promise.all([operators(P), workDays(P.from, P.to, P.op)]);
+  const names = Object.fromEntries(ops.map((o) => [o.id, o.name]));
+  const sessions = await sessionsOf(ops.map((o) => o.id), P.from, P.to);
+  const today = localDate();
+  const rows = days
+    .sort((a, b) => (a.d === b.d ? String(names[a.id] || '').localeCompare(names[b.id] || '') : a.d < b.d ? 1 : -1))
+    .map((d) => {
+      const list = sessions[`${d.id}|${d.d}`] || [];
+      const pairs = list.map((x, i) => {
+        const out = x.out || (i === list.length - 1 && d.logout_at ? new Date(d.logout_at) : null);
+        const how = x.how === 'idle_logout' ? ' (auto)' : '';
+        return `${timeLabel(x.in)} – ${out ? `${timeLabel(out)}${how}` : d.d === today && i === list.length - 1 ? 'still in' : '?'}`;
+      });
+      const gaps = betweenLogouts(list);
+      const early = earlyMinutes(p, { ...d, work_date: d.d });
+      const st = shiftTimes(p, d.d);
+      const how = !d.logout_at ? (d.d === today ? 'Still logged in' : '—')
+        : /^No logout/.test(d.end_note || '') ? 'No logout (closed at last activity)'
+          : /^Logged out automatically/.test(d.end_note || '') ? 'Auto logout (screen not used)' : 'Logged out';
+      return {
+        date: shortDay(`${d.d}T12:00:00Z`), name: names[d.id] || d.id,
+        login: timeLabel(d.login_at), logout: d.logout_at ? timeLabel(d.logout_at) : d.d === today ? 'still in' : '—',
+        sessions: pairs.join(', '), how, logins: list.length || 1,
+        outs: gaps.count || null, outSec: gaps.sec || null, firstOut: gaps.first || '',
+        lateMin: n(d.late_minutes) || null, earlyMin: early || null,
+        shiftEnd: st ? timeLabel(st.end) : 'day off', work: n(d.work), brk: n(d.brk), idle: n(d.idle) || null,
+        _tone: early || gaps.count ? 'amber' : '',
+      };
+    });
+  const T = { date: 'Total', name: `${rows.length} day${rows.length === 1 ? '' : 's'}`, login: '', logout: '', sessions: '', how: '', shiftEnd: '', firstOut: '',
+    logins: sumOf(rows, 'logins'), outs: sumOf(rows, 'outs'), outSec: sumOf(rows, 'outSec'), lateMin: sumOf(rows, 'lateMin'), earlyMin: sumOf(rows, 'earlyMin'), work: sumOf(rows, 'work'), brk: sumOf(rows, 'brk'), idle: sumOf(rows, 'idle') };
+  return {
+    columns: [
+      { key: 'date', label: 'Date' }, { key: 'name', label: 'Operator' }, { key: 'login', label: 'First login', type: 'time' },
+      { key: 'logout', label: 'Last logout', type: 'time' }, { key: 'shiftEnd', label: 'Shift end', type: 'time' },
+      { key: 'earlyMin', label: 'Left early (minutes)', type: 'int', warn: true }, { key: 'lateMin', label: 'Late (minutes)', type: 'int', warn: true },
+      { key: 'outs', label: 'Logged out during the day (times)', type: 'int', warn: true },
+      { key: 'firstOut', label: 'First logout' },
+      { key: 'outSec', label: 'Time logged out during the day', type: 'hours', warn: true },
+      { key: 'sessions', label: 'All logins and logouts' }, { key: 'logins', label: 'Logins', type: 'int' },
+      { key: 'how', label: 'How the day ended' },
+      { key: 'work', label: 'Working hours', type: 'hours' }, { key: 'brk', label: 'Break', type: 'hours' },
+      { key: 'idle', label: IDLE_LABEL, type: 'hours', warn: true },
+    ],
+    rows, total: T,
   };
 }
 
 const FLAG_COLS = ['isbn', 'spelling', 'ddc', 'empty', 'duplicate', 'format'];
+// Mistakes caught before saving (the form refused the save) and after (the reviewer corrected the record)
+const MISTAKE_LABEL = { refEmpty: 'Save refused: mandatory field empty', refFormat: 'Save refused: wrong format', refIsbn: 'Save refused: wrong ISBN', corrected: 'Corrected by the reviewer', other: 'Other flag' };
 async function quality(P) {
-  const [ops, books, flags, sent] = await Promise.all([
-    operators(), booksBy(P.from, P.to, 'operator_id'),
+  const [ops, books, flags, sent, refused, corrected, spot] = await Promise.all([
+    operators(P), booksBy(P.from, P.to, 'operator_id'),
     q(`SELECT b.operator_id g, f.flag_type t, COUNT(*) c FROM book_flags f JOIN books b ON b.id = f.book_id
-       WHERE ${sqlLocalDate('f.created_at')} BETWEEN ? AND ? GROUP BY g, t`, [P.from, P.to]),
+       WHERE ${sqlLocalDate('f.created_at')} BETWEEN ? AND ? AND f.flag_type NOT IN ('spot') GROUP BY g, t`, [P.from, P.to]),
     q(`SELECT operator_code g, COUNT(*) c, SUM(status = 'waiting') waiting FROM send_backs WHERE ${sqlLocalDate('sent_at')} BETWEEN ? AND ? GROUP BY g`, [P.from, P.to]),
+    q(`SELECT user_code g, new_value v FROM audit_log WHERE action = 'record.save_refused' AND ${sqlLocalDate('created_at')} BETWEEN ? AND ?`, [P.from, P.to]),
+    q(`SELECT b.operator_id g, COUNT(DISTINCT r.book_id) c FROM reviews r JOIN books b ON b.id = r.book_id
+       WHERE r.decision IN ('accept_suggestion','edit') AND ${sqlLocalDate('r.decided_at')} BETWEEN ? AND ? GROUP BY g`, [P.from, P.to]),
+    q(`SELECT b.operator_id g, COUNT(*) c, SUM(r.decision = 'send_back') bad FROM reviews r JOIN books b ON b.id = r.book_id
+       WHERE r.is_spot_check = 1 AND ${sqlLocalDate('r.decided_at')} BETWEEN ? AND ? GROUP BY g`, [P.from, P.to]),
   ]);
-  const b = keyBy(books); const s = keyBy(sent);
+  const b = keyBy(books); const s = keyBy(sent); const cor = keyBy(corrected); const sp = keyBy(spot);
   const fl = {};
   for (const f of flags) {
     const k = FLAG_COLS.includes(f.t) ? f.t : 'other';
     const m = (fl[f.g] ||= {});
     m[k] = (m[k] || 0) + n(f.c);
   }
-  const rows = listed(ops, b, fl, s).map((o) => {
+  // Refused saves: each field marked red once per refused save, by kind
+  for (const r of refused) {
+    let v = r.v; try { if (typeof v === 'string') v = JSON.parse(v); } catch { v = {}; }
+    const m = (fl[r.g] ||= {});
+    for (const kind of Object.values(v || {})) {
+      const k = kind === 'empty' ? 'refEmpty' : kind === 'isbn' ? 'refIsbn' : 'refFormat';
+      m[k] = (m[k] || 0) + 1;
+    }
+  }
+  for (const c of corrected) (fl[c.g] ||= {}).corrected = n(c.c);
+  const ALL = [...FLAG_COLS, 'other', 'refEmpty', 'refFormat', 'refIsbn', 'corrected'];
+  const rows = listed(ops, b, fl, s, sp).map((o) => {
     const x = b[o.id] || {}; const f = fl[o.id] || {};
-    const top = Object.entries(f).sort((a2, b2) => b2[1] - a2[1])[0];
+    const top = Object.entries(f).filter(([, v]) => v > 0).sort((a2, b2) => b2[1] - a2[1])[0];
     return {
       name: o.name, entered: n(x.entered), rft: pct(n(x.clean), n(x.entered)),
-      ...Object.fromEntries([...FLAG_COLS, 'other'].map((k) => [k, f[k] || 0])),
+      ...Object.fromEntries(ALL.map((k) => [k, f[k] || 0])),
       sentBack: n(s[o.id]?.c), waiting: n(s[o.id]?.waiting),
-      most: top ? FLAG_LABEL[top[0]] || top[0] : '—',
+      spot: n(sp[o.id]?.c), spotBad: n(sp[o.id]?.bad),
+      most: top ? FLAG_LABEL[top[0]] || MISTAKE_LABEL[top[0]] || top[0] : '—',
     };
   });
   const T = { name: 'Total', most: '' };
-  for (const k of ['entered', ...FLAG_COLS, 'other', 'sentBack', 'waiting']) T[k] = sumOf(rows, k);
+  for (const k of ['entered', ...ALL, 'sentBack', 'waiting', 'spot', 'spotBad']) T[k] = sumOf(rows, k);
   T.rft = pct(sumOf(books, 'clean'), T.entered);
   return {
     columns: [
       { key: 'name', label: 'Operator name' }, { key: 'entered', label: 'Books entered', type: 'int' }, { key: 'rft', label: 'Error-free %', type: 'pct', good: 95 },
-      ...FLAG_COLS.map((k) => ({ key: k, label: FLAG_LABEL[k] || k, type: 'int', warn: true })),
-      { key: 'other', label: 'Other', type: 'int' }, { key: 'sentBack', label: 'Sent back', type: 'int', warn: true }, { key: 'waiting', label: 'Not fixed yet', type: 'int', warn: true },
+      { key: 'refEmpty', label: MISTAKE_LABEL.refEmpty, type: 'int', warn: true }, { key: 'refFormat', label: MISTAKE_LABEL.refFormat, type: 'int', warn: true },
+      { key: 'refIsbn', label: MISTAKE_LABEL.refIsbn, type: 'int', warn: true },
+      ...FLAG_COLS.map((k) => ({ key: k, label: `Flagged: ${FLAG_LABEL[k] || k}`, type: 'int', warn: true })),
+      { key: 'other', label: MISTAKE_LABEL.other, type: 'int' }, { key: 'corrected', label: MISTAKE_LABEL.corrected, type: 'int', warn: true },
+      { key: 'spot', label: 'Spot checked', type: 'int' }, { key: 'spotBad', label: 'Spot check sent back', type: 'int', warn: true },
+      { key: 'sentBack', label: 'Sent back', type: 'int', warn: true }, { key: 'waiting', label: 'Not fixed yet', type: 'int', warn: true },
       { key: 'most', label: 'Most common mistake' },
     ],
     rows, total: T,
-    notes: ['Each number is how many times a check flagged that kind of problem on the operator\'s records in this period.',
-      'Use "Most common mistake" for coaching. "Not fixed yet" = sent back and still waiting for the operator.'],
   };
 }
 
@@ -207,7 +308,7 @@ async function payment(P) {
     q(`SELECT operator_code g, SUM(amount) a FROM pay_payments WHERE project_id = 1 AND cancelled_at IS NULL AND ${sqlLocalDate('approved_at')} BETWEEN ? AND ? GROUP BY g`, [P.from, P.to]),
   ]);
   const pin = keyBy(paidIn);
-  const rows = d.groups.flatMap((g) => g.rows.map((r) => ({
+  const rows = d.groups.flatMap((g) => g.rows.filter((r) => !P.op || r.id === P.op).map((r) => ({
     name: r.name, group: g.title, terms: r.basis.terms.label === 'Not set' ? (r.basis.engagement === 'staff' ? 'On payroll' : 'Not set') : r.basis.terms.label,
     earned: r.payType ? r.earned : null, paidPeriod: n(pin[r.id]?.a), paid: r.paid, due: r.payType ? Math.max(0, r.due) : null,
     status: r.status.label, _tone: r.status.key === 'due' || r.status.key === 'part' ? 'amber' : r.status.key === 'notset' ? 'red' : '',
@@ -220,7 +321,6 @@ async function payment(P) {
       { key: 'paid', label: 'Paid in total', type: 'money' }, { key: 'due', label: 'Due now', type: 'money' }, { key: 'status', label: 'Status' },
     ],
     rows, total: T,
-    notes: ['Earned = all work up to the "to" date on each person\'s pay terms. Due = earned minus everything paid. Approve payments in Contractor payment.'],
   };
 }
 
@@ -254,19 +354,29 @@ async function contractor(P) {
       { key: 'earned', label: `Earned up to ${dayMonth(`${P.to}T12:00:00Z`)}`, type: 'money' }, { key: 'paidPeriod', label: 'Paid in this period', type: 'money' }, { key: 'due', label: 'Due now', type: 'money' },
     ],
     rows, total: T,
-    notes: ['Work columns are for the period. Earned and due are up to the "to" date. People referred by office staff, on their own contract, or company staff are listed as their own lines.'],
   };
 }
 
-const BUILD = { work, daily, attendance, quality, payment, contractor };
+const BUILD = { work, daily, attendance, logins, quality, payment, contractor };
 
-/** One report for a period: { key, title, question, period, columns, rows, total, notes } */
-export async function report(kind, from, to) {
+/** One report for a period: { key, title, question, period, columns, rows, total } */
+export async function report(kind, from, to, op) {
   const def = REPORTS.find((r) => r.key === kind);
   if (!def) throw bad('Unknown report.', 404);
   const P = period(from, to);
   const p = await getProject();
-  return { ...def, project: p.name, from: P.from, to: P.to, periodLabel: P.label, generated: `${shortDay(new Date())}`, ...(await BUILD[kind](P)) };
+  // One person only (reports with a row per person): op = the operator's login ID
+  let people;
+  if (def.perPerson) {
+    people = (await operators()).map((o) => ({ id: o.id, name: o.name, disabled: o.status === 'disabled' }));
+    if (op) {
+      const who = people.find((o) => o.id === String(op));
+      if (!who) throw bad('That operator was not found.', 404);
+      P.op = who.id;
+      P.label = `${P.label} · ${who.name}`;
+    }
+  }
+  return { ...def, project: p.name, from: P.from, to: P.to, op: P.op || '', people, periodLabel: P.label, generated: `${shortDay(new Date())}`, ...(await BUILD[kind](P)) };
 }
 
 /* ===================================================================== CSV */
@@ -277,15 +387,34 @@ const plain = (c, v) => {
   if (c.type === 'money') return n(v).toFixed(2);
   return v;
 };
-export async function reportCsv(kind, from, to, res) {
-  const r = await report(kind, from, to);
+/** A report with a serial number column (S.No) first, for the downloaded files. */
+export function withSno(r) {
+  if (r.columns[0]?.key === '_sno') return r;
+  return {
+    ...r,
+    columns: [{ key: '_sno', label: 'S.No', type: 'int' }, ...r.columns],
+    rows: r.rows.map((row, i) => ({ _sno: i + 1, ...row })),
+    total: { _sno: null, ...r.total },
+  };
+}
+
+/** A report for download: refused when it has no rows (there is nothing to download). */
+export async function reportForFile(kind, from, to, op) {
+  const r = await report(kind, from, to, op);
+  if (!r.rows.length) throw bad('Nothing to download: this report has no rows for the period chosen.', 409);
+  return r;
+}
+
+export async function reportCsv(kind, from, to, res, op) {
+  const r = await reportForFile(kind, from, to, op);
   res.setHeader('Content-Type', 'text/csv; charset=utf-8');
   res.setHeader('Content-Disposition', `attachment; filename="${r.key}-report-${r.from}-to-${r.to}.csv"`);
   res.send(csvText(r));
 }
 
 /** A report (from report()) as CSV text for Excel, with a BOM. Also used for email attachments. */
-export function csvText(r) {
+export function csvText(r0) {
+  const r = withSno(r0);
   const head = r.columns.map((c) => (c.type === 'hours' ? `${c.label} (h)` : c.type === 'money' ? `${c.label} (Rs)` : c.type === 'pct' ? `${c.label} (%)` : c.label));
   const lines = [
     cell(`${r.title} · ${r.project} · ${r.periodLabel}`),

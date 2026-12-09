@@ -2,7 +2,7 @@
 import { db, rowToRecord, COLUMNS, isCustomKey, customColumnOf, setTagWriting } from './db.js';
 import { getConfig } from './formConfig.js';
 import { derivedNumbers } from '../shared/classification.js';
-import { getProject, projectCounts, segmentsOf, totals, projectDays, overtimeOf, isWorkDay, breakList } from './shift.js';
+import { getProject, projectCounts, segmentsOf, totals, projectDays, overtimeOf, isWorkDay, breakList, earlyMinutes, sessionsOf, idleNow, IDLE_AFTER_MIN } from './shift.js';
 import { localDate, timeLabel, hourDec, decLabel, dur, dayMonth, shortDay, addDays, daysBetween, timeToDec, sqlLocalDate, sqlLocalHour, TZ_OFFSET, nowLabel, weekdayOf } from './time.js';
 import { FLAG_LABEL, FLAG_TABS } from './workflow.js';
 import { loadRefData } from './refdata.js';
@@ -12,6 +12,7 @@ import { csvCell, contentMatches, decodeBase64 } from './security.js';
 import { REPORTS, report, reportCsv } from './reports.js';
 import { BASIS_COLS, BASIS_JOIN, basisOf, readBasis, listContractors, saveContractor, payDue, payDueCsv, approvePayments, cancelPayment, getRates, saveRates, ensureRates, PAY_TYPES, ENGAGEMENTS, WORK_ROLES } from './pay.js';
 import { reportXlsx, reportPdf } from './reportFiles.js';
+import { readAppLog, appLogRows } from './appLog.js';
 import { streamImagesZip, IMAGE_EXPORT_MAX } from './imageExport.js';
 import { emailOverview, saveEmailSettings, sendTestEmail, saveSchedule, setScheduleOn, deleteSchedule, sendScheduleNow } from './emailReports.js';
 
@@ -220,7 +221,9 @@ async function hourlyDay(p, date, live) {
 }
 async function hourly(date) {
   const p = await getProject();
-  const d = date && /^\d{4}-\d{2}-\d{2}$/.test(date) ? date : p.today;
+  if (date && !/^\d{4}-\d{2}-\d{2}$/.test(date)) throw bad('Pick a valid date.');
+  if (date && date > p.today) throw bad('That day has not come yet. Pick today or an earlier day.');
+  const d = date || p.today;
   const prev = addDays(d, -1);
   return {
     legendNote: `Number in each box = books entered in that hour. Target: ${p.targets.hourly} an hour, ${Math.round(p.targets.hourly / 2)} in a last half hour. Daily target ${p.targets.daily}.`,
@@ -239,7 +242,10 @@ const KIND = {
   idle: { code: 'b', label: 'Break' },
   away: { code: 'n', label: 'Before the shift start (not counted)' },
 };
-const durOr = (sec) => (sec >= 60 ? dur(sec) : '—');
+// Under a minute is still shown (a short break is not "nothing"): "< 1 min"; no time at all is "—"
+const durOr = (sec) => (sec >= 60 ? dur(sec) : sec >= 1 ? '< 1 min' : '—');
+/** 250 -> "4 h 10 m", 35 -> "35 min" */
+const minText = (m) => (m >= 60 ? `${Math.floor(m / 60)} h ${String(m % 60).padStart(2, '0')} m` : `${m} min`);
 const segSec = (x) => Math.max(0, ((x.ended_at ? new Date(x.ended_at) : new Date()) - new Date(x.started_at)) / 1000);
 
 async function attendance(date) {
@@ -250,7 +256,7 @@ async function attendance(date) {
   const workDay = isWorkDay(p, d);
   const ops = await activeOperators();
   const atts = await q('SELECT * FROM attendance_days WHERE work_date = ?', [d]);
-  const segs = await segmentsOf(atts.map((a) => a.id));
+  const [segs, sessions] = await Promise.all([segmentsOf(atts.map((a) => a.id)), sessionsOf(ops.map((o) => o.id), d, d)]);
   const nowDec = hourDec();
 
   const people = ops.map((o) => {
@@ -268,14 +274,23 @@ async function attendance(date) {
     // Time in office from the shift start (time logged in before the start is not counted)
     const inOffice = a ? t.entering + t.break : 0;
     const ot = a ? overtimeOf(s, p, d) : 0; // after the shift end, or all of a day off
+    const idle = a ? Math.round(idleNow(a, open)) : 0; // working time with the screen not used (part of the working time)
     return {
       id: o.id, name: o.name, basis: basisOf(o).label, status,
       login: a ? timeLabel(a.login_at) : '—', loginLate: !!a?.late_minutes, lateMin: a?.late_minutes || 0,
       logout: !a ? '—' : a.logout_at ? timeLabel(a.logout_at) : live ? 'still in' : '—', logoutEarly: !!a?.left_early,
+      earlyMin: earlyMinutes(p, a), earlyText: earlyMinutes(p, a) ? `left ${minText(earlyMinutes(p, a))} early` : '',
+      // Every login and logout of the day (a person can log out and in again)
+      sessions: (sessions[`${o.id}|${d}`] || []).map((x, i, all) => {
+        const out = x.out || (i === all.length - 1 && a?.logout_at ? new Date(a.logout_at) : null);
+        const how = x.how || (out ? (/^No logout/.test(a?.end_note || '') ? 'auto' : 'logout') : null);
+        return { in: timeLabel(x.in), out: out ? timeLabel(out) : x.how === 'missing' ? '?' : live ? 'still in' : '—', how: { logout: 'Logged out', idle_logout: 'Auto logout (screen not used)', auto: 'No logout: closed at last activity', missing: 'No logout recorded (browser closed?), logged in again' }[how] || '' };
+      }),
       autoClosed: /^No logout/.test(a?.end_note || ''), note: a?.end_note || '',
       workSec: Math.round(t.entering), breakSec: Math.round(t.break),
       overtimeSec: Math.round(ot), overtime: durOr(ot),
       work: durOr(t.entering), breaks: durOr(t.break), inOffice: durOr(inOffice),
+      idleSec: idle, idle: durOr(idle), idleAfterMin: IDLE_AFTER_MIN,
       segs: s.map((x) => [hourDec(x.started_at), x.ended_at ? hourDec(x.ended_at) : nowDec, KIND[x.kind]?.code || 'e']),
       // Each break with its times
       breakTimes: breakList(s), breakCount: breakList(s).filter((b) => b.kind === 'break').length,
@@ -464,6 +479,7 @@ function exportFilter(qs = {}) {
   const from = /^\d{4}-\d{2}-\d{2}$/.test(qs.from || '') ? qs.from : today;
   const to = /^\d{4}-\d{2}-\d{2}$/.test(qs.to || '') ? qs.to : today;
   if (to < from) throw bad('The "to" date is before the "from" date.');
+  if (from > today || to > today) throw bad('Dates in the future have no records. Pick today or earlier.');
   const scope = EXPORT_SCOPES[qs.scope] ? qs.scope : 'accepted';
   // ?operators=OP-01,OP-04 (several), or the older ?operator=OP-01. None = everyone.
   const operators = [...new Set(String(qs.operators ?? qs.operator ?? '').split(',').map((x) => x.trim()).filter((x) => /^OP-\d+$/.test(x)))].slice(0, 200);
@@ -478,13 +494,14 @@ function exportColumns() {
   const fields = getConfig().fields.filter((f) => f.visible && f.key !== 'quantity');
   return [
     ...fields.map((f) => ({ key: f.key, label: f.label, type: f.type })),
-    { key: '_operator', label: 'Saved by' }, { key: '_saved', label: 'Saved on' }, { key: '_status', label: 'Status' },
+    { key: '_operator', label: 'Operator name' }, { key: '_operatorId', label: 'Operator ID' }, { key: '_saved', label: 'Saved on' }, { key: '_status', label: 'Status' },
   ];
 }
 const exportValue = (r, rec, key) => {
   if (key === 'accession') return r.accession || '';
   if (key === 'rfid') return r.rfid || '';
   if (key === '_operator') return r.operator_name || r.operator_id;
+  if (key === '_operatorId') return r.operator_id || '';
   if (key === '_saved') return `${localDate(r.created_at)} ${timeLabel(r.created_at)}`;
   if (key === '_status') return STATUS_TEXT[r.status] || r.status;
   const fd = getConfig().fields.find((f) => f.key === key);
@@ -529,6 +546,8 @@ function marcRecord(r) {
   for (const k of String(f.keywords || '').split(/;\s*/).filter(Boolean)) add('650', '\\0', [['a', k]]);
   for (const a of String(f.otherAuthors || '').split(/;\s*/).filter(Boolean)) add('700', '1\\', [['a', a]]);
   add('852', '\\\\', [['h', f.callNumber], ['p', r.accession], ['x', r.rfid ? `RFID ${r.rfid}` : '']]);
+  // Local note: who entered the record and when (operator name and ID)
+  add('590', '\\\\', [['a', `Entered by ${r.operator_name || r.operator_id}${r.operator_name ? ` (${r.operator_id})` : ''} on ${localDate(r.created_at)}`]]);
   return lines.join('\n');
 }
 
@@ -632,6 +651,17 @@ async function saveTarget(user, key, value) {
     const x = m ? Number(m[1].replace(/,/g, '')) : NaN;
     if (t.value_type === 'minutes' && Number.isFinite(x) && (x < 1 || x > 1440)) throw bad(`${t.label} must be from 1 to 1440 minutes.`);
     if (!Number.isFinite(x) || x < 0 || (t.value_type === 'percent' && x > 100)) throw bad(`${t.label} must be a number${t.value_type === 'percent' ? ' from 0 to 100' : ''}.`);
+    // Book targets are whole books; day-rate hours are up to 24, and a half day is shorter than a full day
+    if (['daily', 'hourly'].includes(key) && (!Number.isInteger(x) || x < 1 || x > 100000)) throw bad(`${t.label} must be a whole number of books (1 or more), for example ${key === 'daily' ? '120' : '15'}.`);
+    if (['full_day_hours', 'half_day_hours'].includes(key)) {
+      if (!(x > 0 && x <= 24) || Math.round(x * 4) !== x * 4) throw bad(`${t.label} must be from 0.25 to 24 hours, in steps of a quarter hour (e.g. 6 or 3.5).`);
+      const other = await one('SELECT value FROM settings WHERE project_id = 1 AND setting_key = ?', [key === 'full_day_hours' ? 'half_day_hours' : 'full_day_hours']);
+      const o = Number(String(other?.value ?? '').replace(/[^0-9.]/g, ''));
+      if (Number.isFinite(o) && o > 0) {
+        if (key === 'half_day_hours' && x >= o) throw bad(`A half day (${x} h) must be shorter than a full day (${o} h).`);
+        if (key === 'full_day_hours' && x <= o) throw bad(`A full day (${x} h) must be longer than a half day (${o} h).`);
+      }
+    }
   }
   await db().query('UPDATE settings SET value = ?, updated_by = ? WHERE project_id = 1 AND setting_key = ?', [v.replace(/\s+/g, ' ').slice(0, 100), user.id, key]);
   await audit(user, 'settings.update', 'setting', key, t.value, v);
@@ -741,7 +771,7 @@ async function listOperators() {
     standardRates: std,
     // Names already used as "referred by", plus the admin logins, to pick from
     referrers: [...new Set([
-      ...rows.map((o) => o.referred_by).filter(Boolean),
+      ...rows.flatMap((o) => String(o.referred_by || '').split(';').map((x) => x.trim())).filter(Boolean),
       ...(await q("SELECT full_name FROM users WHERE role IN ('admin','reviewer','librarian') AND status = 'active' ORDER BY full_name")).map((u) => u.full_name),
     ])],
   };
@@ -803,7 +833,7 @@ async function updateOperator(user, code, body) {
     const other = await mobileTaken(change.phone, code);
     if (other) throw bad(`This mobile number is already used by ${other}.`);
   }
-  if (body.password) { const pp = passwordProblem(body.password); if (pp) throw bad(pp); change.password_hash = hashPassword(body.password); }
+  if (body.password) { const pp = passwordProblem(body.password, u.username); if (pp) throw bad(pp); change.password_hash = hashPassword(body.password); }
   const doc = readDocument(body.addressProof);
   const photo = readPhoto(body.photo);
   const address = optText(body.address, 400); // undefined = not sent, keep it
@@ -821,7 +851,8 @@ async function updateOperator(user, code, body) {
     else if (body.removePhoto) await conn.query("DELETE FROM user_documents WHERE user_code = ? AND doc_type = 'photo'", [code]);
     await conn.commit();
   } catch (e) { await conn.rollback(); throw e; } finally { conn.release(); }
-  if (change.password_hash || change.status === 'disabled') await revokeUserSessions(code); else forgetUser(code);
+  // A new password or a login that is no longer active ends every open login of that operator at once
+  if (change.password_hash || (change.status && change.status !== 'active')) await revokeUserSessions(code); else forgetUser(code);
   await audit(user, 'operator.update', 'user', code, undefined, {
     ...change, ...basis, password_hash: change.password_hash ? '(changed)' : undefined, pc: body.pc,
     addressProof: doc ? doc.file_name : body.removeAddressProof ? '(removed)' : undefined,
@@ -858,6 +889,10 @@ async function listAdd(user, kind, body) {
   if (kind === 'corrections') {
     const correct = String(body?.correct || '').trim();
     if (!/^[A-Za-z'’-]{2,80}$/.test(name) || !/^[A-Za-z'’ -]{2,80}$/.test(correct)) throw bad('Type the wrong spelling and the right one (letters only).');
+    if (name.toLowerCase() === correct.trim().toLowerCase()) throw bad(`The wrong spelling and the right one are the same ("${name}"). Type the misspelt word on the left and the correct word on the right.`);
+    const [[had]] = await db().query('SELECT correct FROM spelling_corrections WHERE wrong = ?', [name.toLowerCase()]);
+    if (had && had.correct.toLowerCase() === correct.toLowerCase()) throw bad(`"${name}" → "${had.correct}" is already on the list.`);
+    if (had && body?.replace !== true) throw Object.assign(bad(`"${name}" is already on the list as "${name.toLowerCase()} → ${had.correct}". Replace it with "${correct}"?`, 409), { code: 'EXISTS' });
     await db().query('INSERT INTO spelling_corrections (wrong, correct) VALUES (?, ?) ON DUPLICATE KEY UPDATE correct = VALUES(correct)', [name.toLowerCase(), correct]);
   } else {
     const L = Object.hasOwn(LISTS, kind) ? LISTS[kind] : null; if (!L) throw bad('Unknown list.', 404);
@@ -909,6 +944,8 @@ async function alerts() {
     .map((o) => item(o.alertKind, { id: `now-${o.id}`, who: o.name, text: o.alertText, when: 'Now', read: false }));
   const today = st.filter((o) => o.att?.login_at && o.att.late_minutes > 0)
     .map((o) => item('late_login', { id: `late-${o.id}`, who: o.name, text: `Logged in at ${timeLabel(o.att.login_at)}, ${o.att.late_minutes} min after the shift start.`, when: `Today, ${timeLabel(o.att.login_at)}`, read: true }));
+  const early = st.filter((o) => o.att?.logout_at && o.att.left_early)
+    .map((o) => { const m = earlyMinutes(p, o.att); return item('left_early', { id: `early-${o.id}`, who: o.name, text: `Logged out at ${timeLabel(o.att.logout_at)}${m ? `, ${minText(m)} before the shift end` : ', before the shift end'}.`, when: `Today, ${timeLabel(o.att.logout_at)}`, read: true }); });
   const earlier = rows.map((r) => item(r.alert_type, {
     id: r.id, who: r.full_name || '',
     // Stored messages start with the operator's name ("Ravi asks about …"); the name is shown on its own line
@@ -920,12 +957,58 @@ async function alerts() {
     groups: [
       { key: 'now', label: 'Needs attention now', items: now },
       { key: 'today', label: 'Late logins today', items: today },
+      { key: 'early', label: 'Left early today', items: early },
       { key: 'notes', label: 'Messages from operators', items: earlier },
     ].filter((g) => g.items.length),
   };
 }
 
 /* ===================================================================== Routes */
+/* ===================================================================== Audit log (Settings > Security) */
+const AUDIT_GROUPS = ['operator', 'payment', 'contractor', 'settings', 'project', 'shift', 'check', 'list', 'tag_writing', 'email', 'export', 'backup', 'form', 'record', 'deny'];
+const DAY = /^\d{4}-\d{2}-\d{2}$/;
+const jsonOf = (v) => { if (v == null) return null; if (typeof v === 'object') return v; try { return JSON.parse(v); } catch { return String(v); } };
+export async function auditLog(query = {}) {
+  const page = Math.max(1, Math.min(10000, parseInt(query.page, 10) || 1));
+  const size = [10, 25, 50, 100].includes(Number(query.size)) ? Number(query.size) : 25;
+  const where = []; const args = [];
+  const group = String(query.group || '');
+  if (group) {
+    if (!AUDIT_GROUPS.includes(group)) throw bad('Unknown kind of change.');
+    where.push('(a.action = ? OR a.action LIKE ?)'); args.push(group, `${group}.%`);
+  }
+  const who = String(query.user || '');
+  if (who === 'system') where.push('a.user_code IS NULL');
+  else if (who) { if (!/^[A-Za-z0-9_-]{1,20}$/.test(who)) throw bad('Unknown person.'); where.push('a.user_code = ?'); args.push(who); }
+  const today = localDate();
+  for (const k of ['from', 'to']) {
+    const v = query[k];
+    if (!v) continue;
+    if (!DAY.test(v) || Number.isNaN(Date.parse(v))) throw bad(`"${k === 'from' ? 'From' : 'To'}" is not a valid date.`);
+    if (v > today) throw bad('Dates cannot be in the future.');
+  }
+  if (query.from && query.to && query.to < query.from) throw bad('"To" must be on or after "From".');
+  if (query.from) { where.push(`${sqlLocalDate('a.created_at')} >= ?`); args.push(query.from); }
+  if (query.to) { where.push(`${sqlLocalDate('a.created_at')} <= ?`); args.push(query.to); }
+  const w = where.length ? `WHERE ${where.join(' AND ')}` : '';
+  const [rows, total, people] = await Promise.all([
+    q(`SELECT a.id, a.user_code, u.full_name name, u.role, a.action, a.entity, a.entity_id, a.old_value, a.new_value, a.ip_address, a.created_at
+       FROM audit_log a LEFT JOIN users u ON u.code = a.user_code ${w} ORDER BY a.id DESC LIMIT ? OFFSET ?`, [...args, size, (page - 1) * size]),
+    one(`SELECT COUNT(*) n FROM audit_log a ${w}`, args),
+    q(`SELECT DISTINCT a.user_code id, u.full_name name FROM audit_log a LEFT JOIN users u ON u.code = a.user_code WHERE a.user_code IS NOT NULL ORDER BY name`),
+  ]);
+  return {
+    page, size, total: n(total?.n), pages: Math.max(1, Math.ceil(n(total?.n) / size)),
+    groups: AUDIT_GROUPS, people,
+    rows: rows.map((r) => ({
+      id: r.id, by: r.user_code ? { id: r.user_code, name: r.name || r.user_code, role: r.role } : null,
+      action: r.action, entity: r.entity, entityId: r.entity_id,
+      old: jsonOf(r.old_value), new: jsonOf(r.new_value), ip: r.ip_address,
+      date: localDate(r.created_at), time: timeLabel(r.created_at),
+    })),
+  };
+}
+
 export function registerAdminRoutes(app, { wrap, requireRole }) {
   const get = (path, fn) => app.get(path, wrap(fn));
   const post = (path, fn) => app.post(path, wrap(fn));
@@ -937,6 +1020,18 @@ export function registerAdminRoutes(app, { wrap, requireRole }) {
   get('/api/admin/live-floor', async (_req, res) => res.json(await liveFloor()));
   get('/api/admin/hourly', async (req, res) => res.json(await hourly(req.query.date)));
   get('/api/admin/attendance', async (req, res) => res.json(await attendance(req.query.date)));
+  get('/api/admin/audit-log', async (req, res) => res.json(await auditLog(req.query)));
+  // System log (Settings > Security & backups): errors, refused requests, logins, browser errors, background jobs
+  get('/api/admin/system-log', async (req, res) => res.json(await readAppLog(req.query)));
+  get('/api/admin/system-log.csv', async (req, res) => {
+    const rows = await appLogRows(req.query);
+    const head = ['Time', 'Level', 'Kind', 'Message', 'User', 'Role', 'IP address', 'Method', 'Address', 'Status', 'Time taken (ms)', 'Reference', 'Details'];
+    const at = (d) => new Date(d).toLocaleString('en-IN', { timeZone: process.env.APP_TIMEZONE || 'Asia/Kolkata', hour12: false });
+    const lines = [head.map(csvCell).join(','), ...rows.map((r) => [at(r.at), r.level, r.category, r.message, r.user?.name || '', r.user?.role || '', r.ip || '', r.method || '', r.path || '', r.status ?? '', r.ms ?? '', r.ref || '', r.details ? JSON.stringify(r.details) : ''].map(csvCell).join(','))];
+    res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+    res.setHeader('Content-Disposition', `attachment; filename="system-log-${new Date().toISOString().slice(0, 10)}.csv"`);
+    res.send(`﻿${lines.join('\r\n')}\r\n`);
+  });
   get('/api/admin/review-queue', async (req, res) => res.json(await reviewQueue(req.query.type || 'all')));
   post('/api/admin/review/decide', async (req, res) => res.json(await decide(req.user, req.body || {})));
   get('/api/admin/export', async (req, res) => res.json(await exportPreview(req.query)));
@@ -980,10 +1075,10 @@ export function registerAdminRoutes(app, { wrap, requireRole }) {
     res.json({ ok: true, id });
   });
   get('/api/admin/reports', async (_req, res) => res.json({ reports: REPORTS }));
-  get('/api/admin/reports/:kind/csv', async (req, res) => reportCsv(req.params.kind, req.query.from, req.query.to, res));
-  get('/api/admin/reports/:kind/xlsx', async (req, res) => reportXlsx(req.params.kind, req.query.from, req.query.to, res));
-  get('/api/admin/reports/:kind/pdf', async (req, res) => reportPdf(req.params.kind, req.query.from, req.query.to, res));
-  get('/api/admin/reports/:kind', async (req, res) => res.json(await report(req.params.kind, req.query.from, req.query.to)));
+  get('/api/admin/reports/:kind/csv', async (req, res) => reportCsv(req.params.kind, req.query.from, req.query.to, res, req.query.op));
+  get('/api/admin/reports/:kind/xlsx', async (req, res) => reportXlsx(req.params.kind, req.query.from, req.query.to, res, req.query.op));
+  get('/api/admin/reports/:kind/pdf', async (req, res) => reportPdf(req.params.kind, req.query.from, req.query.to, res, req.query.op));
+  get('/api/admin/reports/:kind', async (req, res) => res.json(await report(req.params.kind, req.query.from, req.query.to, req.query.op)));
   // Email reports: mail server, schedules (which reports, to whom, every day / week / month), log
   get('/api/admin/email', async (_req, res) => res.json(await emailOverview()));
   put('/api/admin/email/settings', async (req, res) => {
@@ -1032,8 +1127,8 @@ export function registerAdminRoutes(app, { wrap, requireRole }) {
   const tagWriters = async () => ({
     operators: (await q(`SELECT u.code id, u.full_name name, u.status, c.code pc, o.tag_writing on_ FROM users u
       JOIN operators o ON o.user_code = u.code LEFT JOIN computers c ON c.id = o.computer_id
-      WHERE u.role = 'operator' AND u.status <> 'disabled' ORDER BY u.full_name`))
-      .map((r) => ({ id: r.id, name: r.name, pc: r.pc || '', pending: r.status === 'pending', on: !!r.on_ })),
+      WHERE u.role = 'operator' ORDER BY u.status = 'disabled', u.full_name`))
+      .map((r) => ({ id: r.id, name: r.name, pc: r.pc || '', pending: r.status === 'pending', disabled: r.status === 'disabled', on: !!r.on_ })),
   });
   get('/api/admin/tag-writers', async (_req, res) => res.json(await tagWriters()));
   put('/api/admin/tag-writers/:id', async (req, res) => {

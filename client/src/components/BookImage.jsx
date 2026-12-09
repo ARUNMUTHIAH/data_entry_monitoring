@@ -40,7 +40,6 @@ function shrink(file, max = 1200) {
  */
 export default function BookImage({ cover, onChange, found, lookupDone, hasIsbn }) {
   const fileRef = useRef(null);
-  const camRef = useRef(null);
   const [err, setErr] = useState('');
   const [busy, setBusy] = useState(false);
   const [broken, setBroken] = useState(false);
@@ -53,14 +52,17 @@ export default function BookImage({ cover, onChange, found, lookupDone, hasIsbn 
   const take = async (file) => {
     setErr('');
     if (!file) return;
-    if (!/^image\//.test(file.type)) { setErr('Choose a photo (JPG, PNG or WebP).'); return; }
+    // Some phones give the file no type: accept it when the name looks like a photo
+    if (file.type ? !/^image\//.test(file.type) : !/\.(jpe?g|png|webp|heic|heif|gif|bmp)$/i.test(file.name || '')) { setErr('Choose a photo (JPG, PNG or WebP).'); return; }
     if (file.size > 20 * 1024 * 1024) { setErr('This photo is over 20 MB. Take a smaller one.'); return; }
     setBusy(true);
     try {
       const data = await shrink(file);
       setBroken(false);
       onChange({ kind: 'upload', type: 'image/jpeg', data, name: file.name || 'cover.jpg', src: data, source: 'your photo' });
-    } catch (e) { setErr(e.message); } finally { setBusy(false); }
+    } catch (e) {
+      setErr(/heic|heif/i.test(file.type || file.name || '') ? 'This phone saved the photo as HEIC, which the browser cannot open. Set the camera to "Most compatible" (JPG), or choose a JPG.' : e.message);
+    } finally { setBusy(false); }
   };
   const pick = (e) => { const f = e.target.files?.[0]; e.target.value = ''; take(f); };
 
@@ -88,13 +90,12 @@ export default function BookImage({ cover, onChange, found, lookupDone, hasIsbn 
       {err && <div className="tiny" style={{ color: 'var(--red)', marginTop: 6 }}>{err}</div>}
       <div className="row" style={{ gap: 6, marginTop: 10, flexWrap: 'wrap' }}>
         <button type="button" className="btn btn-sm" onClick={() => fileRef.current?.click()} disabled={busy}>{showImg ? 'Change photo' : 'Upload photo'}</button>
-        <button type="button" className="btn btn-sm" onClick={() => camRef.current?.click()} disabled={busy}>Take photo</button>
         {found && cover?.kind === 'upload' && <button type="button" className="btn btn-sm btn-ghost" onClick={() => { setBroken(false); onChange(found); }}>Use the cover found</button>}
         {cover && <button type="button" className="btn btn-sm btn-ghost" onClick={() => { setBroken(false); onChange(null); }}>Remove</button>}
       </div>
-      <input ref={fileRef} type="file" accept="image/jpeg,image/png,image/webp" onChange={pick} style={{ display: 'none' }} />
-      <input ref={camRef} type="file" accept="image/*" capture="environment" onChange={pick} style={{ display: 'none' }} />
-      <div className="tiny muted" style={{ marginTop: 8 }}>Check that it is this edition. If not, take a photo of the front cover. Every copy saved now gets this image.</div>
+      <input ref={fileRef} type="file" accept="image/*" onChange={pick} style={{ display: 'none' }} />
+      {showImg && cover.kind === 'upload' && <div className="tiny green" style={{ marginTop: 6 }}>✓ Photo selected. It is saved with the record.</div>}
+      <div className="tiny muted" style={{ marginTop: 8 }}>Check that it is this edition. If not, upload a photo of the front cover. Every copy saved now gets this image.</div>
     </div>
   );
 }

@@ -35,6 +35,7 @@ const DOWNLOADS = [
   /^\/api\/admin\/export\/download$/,
   /^\/api\/admin\/export\/images$/,
   /^\/api\/admin\/payment\/people\.csv$/,
+  /^\/api\/admin\/system-log\.csv$/,
   /^\/api\/admin\/reports\/[a-z0-9_-]{1,40}\/(csv|xlsx|pdf)$/i,
   /^\/api\/admin\/backups\/[^/]{1,200}\/download$/,
   /^\/api\/admin\/operators\/[A-Za-z0-9_-]{1,40}\/address-proof$/,
@@ -176,6 +177,7 @@ function tunnel(req, res, next) {
   const aadOut = `${INFO}|res|${c}|${n}`;
   const rawSend = res.send.bind(res);
   const sendSealed = (payload) => {
+    res.locals.innerStatus = payload.s; // the real status, for the system log (the envelope itself is always 200)
     for (const h of ['Content-Disposition', 'ETag', 'Last-Modified', 'Content-Length']) res.removeHeader(h);
     res.status(200).type('application/json').setHeader('Cache-Control', 'no-store');
     return rawSend(JSON.stringify(seal(ch.kOut, Buffer.from(JSON.stringify(payload)), aadOut)));

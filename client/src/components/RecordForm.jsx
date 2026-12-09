@@ -1,3 +1,4 @@
+import { useState } from 'react';
 import { IconRfid, IconScan } from './Icons.jsx';
 import { panelSettings } from '../../../shared/panels.js';
 import { SCHEMES, classLabel, schemeLabel, schemeOf, classNumberOf, suggestedBookNumber, suggestedNumber, derivedNumbers, typedByOperator } from '../../../shared/classification.js';
@@ -100,8 +101,10 @@ export function layout(config, { includeHidden = false } = {}) {
  *  below: { key: ReactNode } shown under a field (e.g. "None yet" for accession)
  *  custom: { key: ReactNode } shown instead of the field's own box (e.g. the RFID tag of each copy)
  *  wide: keys of fields that take the whole row
+ *  onAddOption(key, text): adds a new option to a drop-down the admin opened for it; resolves to the option as listed
+ *  editable: keys of the only fields that can be changed (a record sent back by a reviewer); null = as usual
  */
-export function RecordFields({ config, values, onChange, status = {}, showErrors = false, touched, onBlur, display = {}, addons = {}, inputRefs = {}, hide = [], disabled = false, onEnter, unlock = [], below = {}, custom = {}, wide = [] }) {
+export function RecordFields({ config, values, onChange, status = {}, showErrors = false, touched, onBlur, display = {}, addons = {}, inputRefs = {}, hide = [], disabled = false, onEnter, unlock = [], below = {}, custom = {}, wide = [], onAddOption, editable = null }) {
   let n = 0;
   const scheme = schemeOf(values, config); // the class number box follows the chosen classification scheme
   return layout(config).map((sec) => {
@@ -117,7 +120,8 @@ export function RecordFields({ config, values, onChange, status = {}, showErrors
             let st = status[fd.key];
             if (st?.block && !showErrors && !touched?.has(fd.key)) st = null;
             const typed = typedByOperator(fd); // book number / call number typed by the operator
-            const ro = unlock.includes(fd.key) || typed ? false : fd.readOnly || (!!fd.auto && fd.auto !== 'quantity');
+            const locked = !!editable && !editable.includes(fd.key); // sent back: not a field the reviewer questioned
+            const ro = locked || (unlock.includes(fd.key) || typed ? false : fd.readOnly || (!!fd.auto && fd.auto !== 'quantity'));
             const value = display[fd.key] ?? values[fd.key] ?? '';
             // The call number's help names the chosen scheme, e.g. "UDC number and book number."
             const help = fd.key === 'callNumber' && fd.help
@@ -127,7 +131,8 @@ export function RecordFields({ config, values, onChange, status = {}, showErrors
               id: `f-${fd.key}`,
               value,
               readOnly: ro,
-              disabled,
+              // A locked field (sent back, not questioned) cannot even be clicked into
+              disabled: disabled || locked,
               placeholder: fd.key === 'ddc' ? `e.g. ${SCHEMES[scheme].example}` : fd.placeholder || undefined,
               className: fd.mono ? 'mono' : '',
               spellCheck: fd.spellcheck,
@@ -149,7 +154,7 @@ export function RecordFields({ config, values, onChange, status = {}, showErrors
             if (fd.type === 'checkbox') {
               const ticked = String(values[fd.key] ?? '') === '1';
               return (
-                <div className={`fld fld-check w${fd.width} ${st?.tone || ''}`} key={fd.key}>
+                <div className={`fld fld-check w${fd.width} ${st?.tone || ''}${locked ? ' fld-locked' : ''}`} key={fd.key} title={locked ? 'Not questioned by the reviewer: cannot be changed' : undefined}>
                   {/* Same layout as every other field: label row, a box of the same height, then help */}
                   <label htmlFor={`f-${fd.key}`}>
                     <span>{fd.label}{fd.required && <span className="req" title="Must be ticked"> *</span>}</span>
@@ -157,7 +162,7 @@ export function RecordFields({ config, values, onChange, status = {}, showErrors
                   </label>
                   <label className={`tick ${ticked ? 'on' : ''}`}>
                     <input
-                      type="checkbox" id={`f-${fd.key}`} ref={inputRefs[fd.key]} checked={ticked} disabled={disabled || ro}
+                      type="checkbox" id={`f-${fd.key}`} ref={inputRefs[fd.key]} checked={ticked} disabled={disabled || ro || locked}
                       onChange={(e) => onChange?.(fd.key, e.target.checked ? '1' : '0')}
                       onKeyDown={(e) => { if (e.key === 'Enter') { e.preventDefault(); onEnter?.(fd.key, { back: e.shiftKey }); } }}
                     />
@@ -169,7 +174,9 @@ export function RecordFields({ config, values, onChange, status = {}, showErrors
             }
             if (custom[fd.key]) input = custom[fd.key];
             else if (fd.type === 'textarea') input = <textarea rows={2} {...common} />;
-            else if (fd.type === 'select' && !ro) {
+            else if (fd.type === 'select' && !ro && fd.allowAdd && onAddOption && !disabled) {
+              input = <AddableSelect fd={fd} common={common} value={listedOption(fd, value)} onAdd={onAddOption} onChange={onChange} />;
+            } else if (fd.type === 'select' && !ro) {
               input = (
                 // Only the listed options: a value that is not in the list is never shown as chosen
                 <select {...common} value={listedOption(fd, value)} className="fld-select">
@@ -181,7 +188,7 @@ export function RecordFields({ config, values, onChange, status = {}, showErrors
             else if (fd.type === 'date') input = <input type="date" {...common} />;
             else input = <input {...common} maxLength={fd.maxLength || undefined} />;
             return (
-              <div className={`fld w${wide.includes(fd.key) ? 4 : fd.width} ${st?.tone || ''}`} key={fd.key}>
+              <div className={`fld w${wide.includes(fd.key) ? 4 : fd.width} ${st?.tone || ''}${locked ? ' fld-locked' : ''}`} key={fd.key} title={locked ? 'Not questioned by the reviewer: cannot be changed' : undefined}>
                 <label htmlFor={`f-${fd.key}`}>
                   <span>{fd.key === 'ddc' && fd.type !== 'select' ? classLabel(fd.label, scheme) : fd.label}{fd.required && (fd.auto !== 'accession' || unlock.includes(fd.key)) && <span className="req" title="Mandatory"> *</span>}</span>
                   {addons[fd.key] || <span className="n">{n}</span>}
@@ -207,7 +214,7 @@ export function RecordFields({ config, values, onChange, status = {}, showErrors
                   st?.text ? <div className="msg">{st.text}</div> : (() => {
                     const sug = suggestedNumber(fd.key, values, config);
                     const cur = String(value).trim();
-                    if (sug && cur && sug !== cur && !disabled) {
+                    if (sug && cur && sug !== cur && !disabled && !ro) {
                       return <div className="msg help">Changed by you. System value: <button type="button" className="link-btn mono" onClick={() => onChange?.(fd.key, sug)}>Use {sug}</button></div>;
                     }
                     if (sug && cur === sug) return <div className="msg help">Filled automatically. You can change it.</div>;
@@ -222,6 +229,52 @@ export function RecordFields({ config, values, onChange, status = {}, showErrors
       </div>
     );
   });
+}
+
+const ADD_NEW = '__add_new__';
+/** A drop-down whose last entry, "+ Add new …", opens a box to type a new option (e.g. a new library). */
+function AddableSelect({ fd, common, value, onAdd, onChange }) {
+  const [adding, setAdding] = useState(false);
+  const [text, setText] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState('');
+  const what = fd.label.toLowerCase();
+  const close = () => { setAdding(false); setText(''); setErr(''); setTimeout(() => document.getElementById(common.id)?.focus(), 0); };
+  const add = async () => {
+    const t = text.trim().replace(/\s+/g, ' ');
+    if (!t) { setErr(`Type the new ${what}.`); return; }
+    setBusy(true); setErr('');
+    try {
+      const opt = await onAdd(fd.key, t);
+      onChange?.(fd.key, opt);
+      close();
+    } catch (e) { setErr(e.message); } finally { setBusy(false); }
+  };
+  if (adding) {
+    return (
+      <div className="add-option">
+        <div className="row" style={{ gap: 6 }}>
+          <input id={common.id} autoFocus maxLength={80} placeholder={`New ${what}`} value={text} disabled={busy} style={{ flex: 1, minWidth: 0 }}
+            onChange={(e) => { setText(e.target.value); setErr(''); }}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter' && !e.nativeEvent.isComposing) { e.preventDefault(); e.stopPropagation(); add(); }
+              if (e.key === 'Escape') { e.preventDefault(); close(); }
+            }} />
+          <button type="button" className="btn btn-sm btn-primary" onClick={add} disabled={busy}>{busy ? 'Adding…' : 'Add'}</button>
+          <button type="button" className="btn btn-sm btn-ghost" onClick={close} disabled={busy} aria-label="Cancel">✕</button>
+        </div>
+        {err && <div className="tiny" style={{ color: 'var(--red)', marginTop: 3 }}>{err}</div>}
+      </div>
+    );
+  }
+  return (
+    <select {...common} value={value} className="fld-select"
+      onChange={(e) => { if (e.target.value === ADD_NEW) { setAdding(true); return; } onChange?.(fd.key, e.target.value); }}>
+      <option value="">Choose…</option>
+      {fd.options.map((o) => <option key={o} value={o}>{o}</option>)}
+      <option value={ADD_NEW}>+ Add new {what}…</option>
+    </select>
+  );
 }
 
 /**

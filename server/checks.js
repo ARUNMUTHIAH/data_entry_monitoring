@@ -59,6 +59,17 @@ export function runChecks(rec, existing = [], enabled = {}, opts = {}) {
 
   // Admin validation (mandatory, format). These block saving.
   const errors = validateFields(rec, config, enabled);
+  // ISBN shape: only digits (X may end a 10-digit ISBN), and 10 or 13 of them. A wrong shape blocks saving;
+  // a wrong check digit (below) is only flagged, so a book with a misprinted ISBN can still be entered.
+  if (shown('isbn') && isFilled(rec.isbn) && !errors.isbn) {
+    const v = String(rec.isbn).trim().toUpperCase();
+    const digits = v.replace(/[^0-9]/g, '').length;
+    if (/[^0-9X]/.test(v) || (v.includes('X') && !/^\d{9}X$/.test(v))) {
+      errors.isbn = `${label('isbn')} can have only digits (an X may be the last character of a 10-digit ISBN). Check what was typed: "${v.slice(0, 20)}".`;
+    } else if (v.length !== 10 && v.length !== 13) {
+      errors.isbn = `${label('isbn')} must have 10 or 13 digits. ${digits} ${digits === 1 ? 'digit was' : 'digits were'} typed.`;
+    }
+  }
   for (const [k, text] of Object.entries(errors)) field[k] = { tone: 'red', text, block: true };
   const missing = Object.keys(errors).filter((k) => !isFilled(rec[k]));
   const invalid = Object.keys(errors).filter((k) => isFilled(rec[k]));

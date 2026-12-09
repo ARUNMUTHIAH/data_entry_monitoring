@@ -30,12 +30,68 @@ export const userId = () => currentUser()?.id || '';
 /** Where each role lands after login. */
 export const homeFor = (role) => (role === 'admin' ? '/admin/overview' : '/operator/new-record');
 
+/* ---------------- System log: errors in the browser ----------------
+   Page crashes, scripts that failed and calls that could not reach the server are sent to the server's system log
+   (Settings > Security & backups > System log). When the server cannot be reached they wait in this browser
+   (at most 20) and are sent with the next call that works. The same message is sent at most once a minute. */
+const LOG_KEY = '2cqr-pending-log';
+const recent = new Map();
+let sendingLog = false;
+function pendingLog() { try { return JSON.parse(localStorage.getItem(LOG_KEY)) || []; } catch { return []; } }
+function keepPending(list) { try { localStorage.setItem(LOG_KEY, JSON.stringify(list.slice(-20))); } catch { /* storage blocked */ } }
+async function sendPendingLog() {
+  if (sendingLog) return;
+  const list = pendingLog();
+  if (!list.length) return;
+  sendingLog = true;
+  try {
+    while (list.length) {
+      await secureCall('POST', '/client-log', list[0], getSession()?.token);
+      list.shift();
+      keepPending(list);
+    }
+  } catch { /* still offline: try again later */ } finally { sendingLog = false; }
+}
+/** Sends an error from the browser to the system log. entry: { kind, message, stack, source, api, status, level }. */
+export function reportClientError(entry) {
+  try {
+    const message = String(entry.message || 'error').slice(0, 800);
+    const sig = `${entry.kind}|${message}`;
+    if (Date.now() - (recent.get(sig) || 0) < 60000) return;
+    recent.set(sig, Date.now());
+    keepPending([...pendingLog(), {
+      level: entry.level || 'error', kind: String(entry.kind || 'error').slice(0, 40), message,
+      stack: entry.stack ? String(entry.stack).slice(0, 4000) : undefined, source: entry.source ? String(entry.source).slice(0, 300) : undefined,
+      api: entry.api ? String(entry.api).slice(0, 300) : undefined, status: Number.isInteger(entry.status) ? entry.status : undefined,
+      page: `${window.location.pathname}`.slice(0, 300), at: new Date().toISOString(),
+    }]);
+    sendPendingLog();
+  } catch { /* logging must never break the page */ }
+}
+if (typeof window !== 'undefined') {
+  window.addEventListener('error', (e) => {
+    // A picture or script that did not load has no message; skip those
+    if (!e.message) return;
+    reportClientError({ kind: 'script', message: e.message, stack: e.error?.stack, source: `${e.filename || ''}:${e.lineno || ''}:${e.colno || ''}` });
+  });
+  window.addEventListener('unhandledrejection', (e) => {
+    const r = e.reason;
+    if (r?.network || r?.status) return; // failed server calls are logged where they happen
+    reportClientError({ kind: 'promise', message: r?.message || String(r), stack: r?.stack });
+  });
+  // Something waiting from an earlier offline spell: send it once the page has loaded
+  setTimeout(sendPendingLog, 5000);
+}
+
 /* ---------------- API ---------------- */
 // Every call is encrypted (secure.js): the address, the login token, what is sent and the answer.
 async function call(method, url, body) {
   try {
-    return await secureCall(method, url, body, getSession()?.token);
+    const r = await secureCall(method, url, body, getSession()?.token);
+    if (pendingLog().length) sendPendingLog(); // the server is back: send what waited
+    return r;
   } catch (e) {
+    if (!e.status && !url.startsWith('/client-log')) reportClientError({ kind: 'network', message: `Server not reachable: ${method} ${url.split('?')[0]}`, api: url.split('?')[0], level: 'warn' });
     if (e.network) throw e;
     if (e.status) throw Object.assign(new Error(friendlyError(e.status, e.data?.error, url)), { data: e.data || {}, status: e.status });
     throw Object.assign(new Error("Can't reach the server. Check the network connection, then try again."), { data: {}, network: true });
@@ -43,7 +99,7 @@ async function call(method, url, body) {
 }
 function check(r, url) {
   // Session expired or server restarted: back to login
-  if (r.s === 401 && !url.startsWith('/auth/login')) {
+  if (r.s === 401 && !url.startsWith('/auth/login') && !url.startsWith('/db-settings')) {
     clearSession();
     if (window.location.pathname !== '/login') window.location.href = '/login';
   }
@@ -63,7 +119,7 @@ async function request(method, url, body) {
 
 /** A message a person can act on. Server messages written for users are kept; technical ones are replaced. */
 function friendlyError(status, msg, url) {
-  if (status === 401) return url.startsWith('/auth/login') ? (msg || 'Wrong username or password.') : 'Your login has expired. Please log in again.';
+  if (status === 401) return url.startsWith('/auth/login') || url.startsWith('/db-settings') ? (msg || 'Wrong username or password.') : 'Your login has expired. Please log in again.';
   if (status === 403) return 'You do not have access to this. Ask the admin if you need it.';
   if (status >= 500 || !msg || /^(Server error|Database error)|ER_[A-Z_]+|ECONN|ETIMEDOUT|Request failed/.test(msg)) {
     if (status === 404) return 'That item was not found. It may have been removed. Refresh the page.';
@@ -153,6 +209,7 @@ export function useApi(url) {
 
   const reload = useCallback(() => {
     const n = ++latest.current;
+    if (!url) { setLoading(false); return Promise.resolve(); } // null: nothing to load
     setLoading(true);
     return api.get(url)
       .then((d) => { if (n === latest.current) { setData(d); setError(null); } })

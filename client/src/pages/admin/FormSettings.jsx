@@ -24,6 +24,14 @@ const AUTO_NOTE = {
   callNumber: 'Filled automatically from the class number (in the chosen scheme, found by the ISBN lookup) and the book number, e.g. "005.133 KER". It updates when either changes. The operator can change it; a changed value is kept.',
 };
 
+/** What each built-in field is for, shown when the admin gave it another label (e.g. "Department" on the class number). */
+const BUILTIN_MEANING = {
+  isbn: 'ISBN', language: 'Language', title: 'Title', subtitle: 'Subtitle', edition: 'Edition', author: 'Author, surname first',
+  otherAuthors: 'Other authors', publisher: 'Publisher', place: 'Place of publication', year: 'Year', pages: 'Pages', series: 'Series',
+  price: 'Price', keywords: 'Subject keywords', classScheme: 'Classification scheme', ddc: 'Class number', supplier: 'Supplier and bill number',
+  cd: 'Comes with a CD', cdNumber: 'CD number', damaged: 'Damaged', withdrawn: 'Withdrawn',
+};
+
 const keyFromLabel = (label, taken) => {
   const base = `c_${String(label).toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '').slice(0, 30) || 'field'}`;
   let k = base; let i = 2;
@@ -71,6 +79,22 @@ export default function FormSettings() {
     const h = (e) => { if (dirty) { e.preventDefault(); e.returnValue = ''; } };
     window.addEventListener('beforeunload', h);
     return () => window.removeEventListener('beforeunload', h);
+  }, [dirty]);
+  // ... and before leaving this screen inside the app (menu links, the Settings tabs, Log out)
+  const rootRef = useRef(null);
+  useEffect(() => {
+    if (!dirty) return undefined;
+    const onClick = (e) => {
+      const el = e.target.closest?.('a[href], .tabs-pill button, [data-leave]');
+      if (!el || rootRef.current?.contains(el)) return;
+      if (el.tagName === 'A' && (el.target === '_blank' || el.hasAttribute('download'))) return;
+      if (!window.confirm('The New record form has changes that are not saved.\n\nOK: leave and lose the changes.\nCancel: stay here, then click "Save changes".')) {
+        e.preventDefault();
+        e.stopPropagation();
+      }
+    };
+    document.addEventListener('click', onClick, true);
+    return () => document.removeEventListener('click', onClick, true);
   }, [dirty]);
 
   if (!cfg) return <Loading error={error} />;
@@ -195,7 +219,7 @@ export default function FormSettings() {
   const customCount = cfg.fields.filter((f) => !f.builtin).length;
 
   return (
-    <div className="page">
+    <div className="page" ref={rootRef}>
       <div className="card fb-toolbar">
         <div>
           <div className="card-title">New book record form</div>
@@ -452,8 +476,6 @@ function FieldEditor({ f, sections, isNew, problems = [], accession, onAccession
   // Message for one setting, and a red border for its input
   const err = (...props) => problems.filter((p) => props.includes(p.prop)).map((p) => p.message).join(' ') || null;
   const bad = (...props) => (err(...props) ? ' bad' : '');
-  const shownProps = ['label', 'key', 'section', 'options', 'defaultValue', 'placeholder', 'help', 'min', 'max', 'minLength', 'maxLength', 'pattern', 'patternMessage', 'visible', 'required', 'accession.mode', 'accession.prefix', 'accession.suffix', 'accession.digits', 'showIf'];
-  const otherProblems = problems.filter((p) => !shownProps.includes(p.prop));
   const typeChoices = f.builtin ? TYPES.filter((t) => (f.allowTypes || [f.type]).includes(t.value)) : TYPES;
   const [optionsText, setOptionsText] = useState(f.options.join('\n'));
   const isText = ['text', 'textarea'].includes(f.type);
@@ -475,6 +497,14 @@ function FieldEditor({ f, sections, isNew, problems = [], accession, onAccession
         <button className="btn btn-sm btn-ghost" onClick={onClose} aria-label="Close">✕</button>
       </div>
       {f.auto && <div className="fb-note">{AUTO_NOTE[f.auto]}</div>}
+      {f.builtin && BUILTIN_MEANING[f.key] && f.label.trim().toLowerCase() !== BUILTIN_MEANING[f.key].toLowerCase() && (
+        <div className="fb-note">Built-in field: the app uses it as <b>{BUILTIN_MEANING[f.key]}</b>{f.key === 'ddc' ? ' (it makes the call number)' : ''}. Renaming it does not change what it is used for.</div>
+      )}
+      {problems.length > 0 && (
+        <div className="fb-err" role="alert" style={{ marginBottom: 8 }}>
+          <b>{problems.length === 1 ? '1 problem' : `${problems.length} problems`} in this field:</b> {problems.map((p) => p.message).join(' ')}
+        </div>
+      )}
       {f.auto === 'bookNumber' && (
         <Row label="Book number style">
           <div className="seg">
@@ -487,7 +517,6 @@ function FieldEditor({ f, sections, isNew, problems = [], accession, onAccession
           <div className="tiny muted" style={{ marginTop: 4, lineHeight: 1.45 }}>{BOOK_NUMBER_STYLES[f.style || 'surname3']} The book number stays the same when the classification scheme changes.</div>
         </Row>
       )}
-      {otherProblems.map((p, i) => <div key={i} className="fb-err" style={{ marginBottom: 8 }}>{p.message}</div>)}
 
       <Row label="Label" error={err('label', 'key')}>
         <input className={'fb-input' + bad('label', 'key')} maxLength={LIMITS.label} value={f.label} onChange={(e) => onLabel(e.target.value)} onBlur={onLabelDone} autoFocus={isNew} />
@@ -520,6 +549,12 @@ function FieldEditor({ f, sections, isNew, problems = [], accession, onAccession
           <textarea className={'fb-input' + bad('options')} rows={5} value={optionsText}
             onChange={(e) => { setOptionsText(e.target.value); onChange({ options: [...new Set(e.target.value.split('\n').map((o) => o.trim()).filter(Boolean))] }); }} />
         </Row>
+      )}
+      {f.type === 'select' && !['classScheme', 'ddc'].includes(f.key) && (
+        <label className="fb-check" style={{ marginTop: -4, marginBottom: 10 }}>
+          <input type="checkbox" checked={!!f.allowAdd} onChange={(e) => onChange({ allowAdd: e.target.checked })} />
+          <span><span className="small">Operators can add a new option</span><span className="tiny muted" style={{ display: 'block' }}>Shows "+ Add new {String(f.label || 'option').toLowerCase()}…" in the list, e.g. a new library. It is added to this list for everyone.</span></span>
+        </label>
       )}
       {f.key === 'ddc' && f.type === 'select' && <ClassCodes f={f} onChange={onChange} />}
 

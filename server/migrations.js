@@ -18,6 +18,13 @@ export async function migrate(c) {
     await c.query('UPDATE book_edit_log l JOIN books b ON b.accession = l.accession SET l.book_id = b.id');
   }
   if (await has('operator_events', null)) await c.query('ALTER TABLE operator_events MODIFY accession VARCHAR(40) NULL');
+  // Auto logout after the screen was left idle is kept on the timeline as its own kind of logout
+  {
+    const [[et]] = await c.query("SELECT COLUMN_TYPE t FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'operator_events' AND COLUMN_NAME = 'event_type'");
+    if (et && !String(et.t).includes("'idle_logout'")) {
+      await c.query("ALTER TABLE operator_events MODIFY event_type ENUM('login','logout','idle_logout','break_start','break_end','idle_start','idle_end','heartbeat','record_saved','record_edited','draft_saved','resubmitted') NOT NULL");
+    }
+  }
   // Review tables now point to books by id. They were not used before this change; rebuild them only while empty.
   const old = [];
   for (const t of ['reviews', 'send_backs', 'ddc_decisions', 'book_flags']) if (await has(t, 'accession')) old.push(t);
@@ -66,7 +73,12 @@ export async function migrateAfter(c) {
   const [[eg]] = await c.query("SELECT COLUMN_TYPE t FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'operators' AND COLUMN_NAME = 'engagement'");
   if (eg && !String(eg.t).includes("'referral'")) await c.query("ALTER TABLE operators MODIFY engagement ENUM('contractor','referral','freelance','staff') NOT NULL DEFAULT 'contractor'");
   if (!(await has('operators', 'referred_by'))) {
-    await c.query("ALTER TABLE operators ADD COLUMN referred_by VARCHAR(120) NULL AFTER contractor_id, ADD COLUMN work_role ENUM('entry','tagging','both') NOT NULL DEFAULT 'entry' AFTER referred_by");
+    await c.query("ALTER TABLE operators ADD COLUMN referred_by VARCHAR(255) NULL AFTER contractor_id, ADD COLUMN work_role ENUM('entry','tagging','both') NOT NULL DEFAULT 'entry' AFTER referred_by");
+  }
+  // More than one office staff member can refer a person ("Priya; Arun"), so the column holds more
+  {
+    const [[rb]] = await c.query("SELECT CHARACTER_MAXIMUM_LENGTH len FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'operators' AND COLUMN_NAME = 'referred_by'");
+    if (rb && Number(rb.len) < 255) await c.query('ALTER TABLE operators MODIFY referred_by VARCHAR(255) NULL');
   }
   // Book cover images (book_images is created by schema.sql)
   if (!(await has('books', 'cover_image_id'))) {

@@ -123,7 +123,7 @@ CREATE TABLE IF NOT EXISTS operators (
   left_on        DATE NULL,
   engagement     ENUM('contractor','referral','freelance','staff') NOT NULL DEFAULT 'contractor',
   contractor_id  INT UNSIGNED NULL,
-  referred_by    VARCHAR(120) NULL,                       -- office staff member who referred this person
+  referred_by    VARCHAR(255) NULL,                       -- office staff who referred this person ("Priya; Arun")
   work_role      ENUM('entry','tagging','both') NOT NULL DEFAULT 'entry',
   tag_writing    TINYINT(1)   NOT NULL DEFAULT 0,          -- may write accession numbers to RFID tags (has a reader)
   pay_type       ENUM('per_book','per_day','per_hour','project') NULL,
@@ -240,7 +240,7 @@ CREATE TABLE IF NOT EXISTS activity_segments (
 CREATE TABLE IF NOT EXISTS operator_events (
   id             BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
   operator_code  VARCHAR(20) NOT NULL,
-  event_type     ENUM('login','logout','break_start','break_end','idle_start','idle_end','heartbeat','record_saved','record_edited','draft_saved','resubmitted') NOT NULL,
+  event_type     ENUM('login','logout','idle_logout','break_start','break_end','idle_start','idle_end','heartbeat','record_saved','record_edited','draft_saved','resubmitted') NOT NULL,
   accession      VARCHAR(40) NULL,
   detail         VARCHAR(255) NULL,                       -- e.g. title being typed
   occurred_at    DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),

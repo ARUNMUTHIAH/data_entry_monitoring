@@ -2,7 +2,7 @@
  * Password rules for a new or changed password. Used by the server (the real check) and by the
  * admin form (live checklist), so both always say the same thing.
  */
-export const PASSWORD_MIN = 6;
+export const PASSWORD_MIN = 8;
 export const PASSWORD_MAX = 200;
 
 export const PASSWORD_RULES = [

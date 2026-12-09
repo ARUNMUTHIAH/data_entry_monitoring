@@ -50,6 +50,7 @@ export function flagsFromResult(result, fields) {
 }
 
 /** Right-first-time share of an operator's records (0-100), used to pick more spot checks for weaker operators. */
+export const operatorRftOf = (operator) => operatorRft(db(), operator);
 async function operatorRft(conn, operator) {
   const [[r]] = await conn.query('SELECT COUNT(*) n, SUM(flag_count = 0) clean FROM books WHERE operator_id = ?', [operator]);
   return r.n ? (100 * Number(r.clean)) / r.n : 100;
@@ -61,12 +62,12 @@ async function operatorRft(conn, operator) {
  * record is accepted at once or picked for a random spot check.
  * Returns { copy(i) -> { columns, flags } } where columns go on the books row and flags are book_flags rows.
  */
-export async function planNewSave(result, fields, operator, quantity) {
+export async function planNewSave(result, fields, operator, quantity, rftKnown = null) {
   const flags = flagsFromResult(result, fields);
   const on = enabledChecks();
   const spot = checkParams('spot');
   // The operator's right-first-time share only matters for clean records (how often to pick a spot check)
-  const rft = !flags.length && on.spot !== false ? await operatorRft(db(), operator) : 100;
+  const rft = !flags.length && on.spot !== false ? (rftKnown ?? await operatorRft(db(), operator)) : 100;
   const copies = Array.from({ length: quantity }, () => {
     const rows = flags.map((f) => ({ ...f }));
     if (!rows.length && on.spot !== false) {

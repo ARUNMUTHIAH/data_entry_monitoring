@@ -78,7 +78,7 @@ Production: `npm run build` then `npm start`. The server then serves the built R
 
 - **Standard rates** (Contractor payment → Standard rates): set once: ₹ per book, per day, per hour, and the project amount.
 - Each operator has a work basis (referred by a contractor / by office staff, own contract, company staff) and a payment basis.
-  Rate used: the operator's own rate, else the standard rate for their basis (rate left empty), else their contractor's rate.
+  Rate used: the operator's own rate, else their contractor's rate (referred by a contractor with pay terms), else the standard rate for their payment basis.
 - **Pay & approve**: for work up to a date, each person's **earned** amount, what is already **paid**, and what is **due**
   (earned − paid), grouped by contractor. **Approve** records the due amount (or a part payment) as paid, with an optional
   UTR / cheque reference, so the same work is never paid twice. Payments made are listed and can be cancelled (the amount
@@ -198,7 +198,14 @@ Readers such as the OMNIKEY 5022 do not type like a keyboard, and a browser cann
 own smart card service (`winscard.dll`, no vendor SDK or drivers to install) and passes each tag's ID (UID) to the
 2CQR page on that PC.
 
-- Start it: `npm run reader` (also started by `npm run dev`). Needs Node.js on the PC; nothing else.
+- **Set up once per PC (live use):** download `reader-setup.zip` from the web app (the "Reader offline · Set up" pill,
+  or Overview → "Download reader setup"), unzip, double-click `Install-Reader.cmd`. It installs Node.js if missing
+  (winget), copies the agent to `%LOCALAPPDATA%\2CQR\ReaderAgent`, and starts it hidden at every Windows login,
+  restarting it if it stops (log: `agent.log` there). Plugging the reader in at any time then shows **Reader online**
+  in the page within seconds. Run it as administrator to also let Chrome/Edge reach the agent without the
+  "local network" prompt. `Uninstall-Reader.cmd` removes it. The zip is rebuilt by `npm run pack-reader`
+  (part of `npm run build`).
+- Development: `npm run reader` (also started by `npm run dev`).
 - It listens on `http://127.0.0.1:47800` (`/status`, `/events`); change with `READER_AGENT_PORT`. If you change it,
   set `localStorage['2cqr-reader-agent']` in the browser to the new address.
 - New record: tapping a tag fills the next empty RFID row (or the row the cursor is in), checked like a typed tag.

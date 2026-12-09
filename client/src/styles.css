@@ -354,6 +354,10 @@ table { border-collapse: collapse; width: 100%; }
 }
 .fld input:focus, .fld textarea:focus { outline: none; border-color: var(--ink-2); box-shadow: 0 0 0 3px rgba(0,0,0,.06); }
 .fld input[readonly] { background: #f6f6f6; border-style: dashed; color: var(--muted); }
+/* A sent-back record: fields the reviewer did not question are shown but cannot be changed */
+.fld-locked > label { opacity: .7; }
+.fld-locked input, .fld-locked textarea, .fld-locked select { cursor: not-allowed; background: #f3f3f5; color: var(--muted); border-style: dashed; pointer-events: none; user-select: none; }
+.fld-locked { cursor: not-allowed; }
 .fld.red input { border-color: #f08d94; background: #fff5f6; }
 .fld.amber input { border-color: var(--amber-line); background: #fffaf0; }
 .fld.green input { border-color: #4caf7f; }
@@ -949,8 +953,18 @@ input, select, textarea { max-width: 100%; }
 .login-forgot { background: none; border: 0; padding: 0; font: inherit; font-size: 12px; font-weight: 600; color: var(--red); cursor: pointer; }
 .login-forgot:hover { text-decoration: underline; }
 .login-forgot:focus-visible { outline: 2px solid var(--red); outline-offset: 2px; border-radius: 3px; }
-.forgot-modal { width: 420px; }
-.forgot-icon { width: 40px; height: 40px; border-radius: 50%; display: grid; place-items: center; background: var(--red-soft); color: var(--red); font-size: 20px; font-weight: 700; margin-bottom: 10px; }
+.forgot-modal { width: 380px; position: relative; text-align: center; padding: 26px 24px 22px; }
+.forgot-icon { width: 52px; height: 52px; border-radius: 50%; display: grid; place-items: center; background: var(--red-soft); color: var(--red); margin: 0 auto 12px; box-shadow: 0 0 0 6px rgba(200, 30, 40, .06); }
+.forgot-modal h2 { font-size: 18px; }
+.forgot-text { margin: 8px auto 0; max-width: 300px; font-size: 13px; line-height: 1.6; color: var(--ink-2); }
+.forgot-ok { width: 100%; justify-content: center; margin-top: 18px; height: 38px; }
+/* × close button in the top right corner of a pop-up */
+.modal { position: relative; }
+.modal-x { position: absolute; top: 10px; right: 10px; width: 30px; height: 30px; display: grid; place-items: center; border: 0; background: none; border-radius: 8px;
+  font-size: 22px; line-height: 1; color: var(--muted); cursor: pointer; padding: 0; }
+.modal-x:hover:not(:disabled) { background: rgba(0, 0, 0, .06); color: var(--ink, #111); }
+.modal-x:focus-visible { outline: 2px solid var(--red); outline-offset: 1px; }
+.modal-x:disabled { opacity: .4; cursor: default; }
 .forgot-steps { margin: 12px 0 0; padding-left: 20px; font-size: 12.5px; line-height: 1.6; color: var(--ink-2); }
 .forgot-steps li + li { margin-top: 4px; }
 .forgot-note { margin-top: 12px; padding: 9px 11px; border-radius: 8px; background: #f6f6f8; color: var(--ink-2); line-height: 1.5; }
@@ -1007,10 +1021,7 @@ body { overflow-x: hidden; }
   .tabs-pill { max-width: 100%; }
   .pager { justify-content: center; }
 }
-/* very large monitors: keep content from stretching too wide to read */
-@media (min-width: 1800px) {
-  .page, .op-page { max-width: 1700px; margin-left: auto; margin-right: auto; }
-}
+/* Pages use the full width of the screen on every monitor size (no empty bands at the sides) */
 
 /* Password field: show/hide, strength bar, rules checklist */
 .pw-wrap { position: relative; }
@@ -1042,3 +1053,166 @@ body { overflow-x: hidden; }
 /* Breaks taken: one line per break with its times (admin Attendance, operator My attendance) */
 .break-times { margin-bottom: 12px; max-width: 560px; }
 .table-compact th, .table-compact td { padding: 5px 8px; font-size: 12.5px; }
+
+/* Sent back: count on the tab, and the steps of a correction */
+.op-nav .nav-count { display: inline-block; min-width: 18px; padding: 0 5px; margin-left: 5px; border-radius: 9px; background: var(--red); color: #fff; font-size: 11px; line-height: 18px; text-align: center; font-weight: 600; }
+.sb-steps { margin: 8px 0 0; padding-left: 18px; line-height: 1.6; color: var(--ink); }
+.add-option input { height: 34px; }
+.att-sessions { display: flex; flex-direction: column; gap: 2px; margin-bottom: 8px; }
+.audit-card { grid-column: 1 / -1; }
+.audit-details { margin: 0; padding: 0; list-style: none; line-height: 1.5; word-break: break-word; }
+.audit-filters .set-input { max-width: 100%; }
+
+/* Settings pages: every box in a card is the same width and lines up on the right; labels line up on the left */
+.settings-page .card-head { min-height: 28px; margin-bottom: 8px; }
+.settings-page .set-row { align-items: flex-start; border-bottom: 1px solid var(--line-2); padding: 8px 0; }
+.settings-page .set-row:last-child { border-bottom: 0; }
+.settings-page .set-row > :first-child { flex: 1 1 auto; min-width: 0; padding-top: 7px; }
+.settings-page .set-row > :last-child:not(:first-child) { flex: 0 0 190px; max-width: 190px; text-align: left !important; }
+.settings-page .set-row .set-input { width: 100% !important; min-width: 0 !important; text-align: left !important; font-weight: 500; }
+.settings-page .set-row .pw-wrap { width: 100%; }
+.settings-page .check-row { align-items: flex-start; padding: 10px 0; }
+.settings-page .check-row .toggle { margin-top: 1px; }
+.settings-page .sb-grid { align-items: stretch; }
+.settings-page .sb-grid > .card { height: 100%; }
+/* Audit log: filters on one line, cells start at the top so a long Details list does not push the others down */
+.audit-filters { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 10px; }
+.audit-filters .set-input { text-align: left; font-weight: 500; height: 32px; }
+.audit-filters select.set-input { min-width: 190px; }
+.audit-date { display: inline-flex; align-items: center; gap: 6px; color: var(--ink-2); }
+.audit-table { width: 100%; table-layout: fixed; }
+.audit-table col.c-sno { width: 56px; }
+.audit-table col.c-when { width: 150px; }
+.audit-table col.c-who { width: 13%; }
+.audit-table col.c-role { width: 86px; }
+.audit-table col.c-area { width: 110px; }
+.audit-table col.c-what { width: 15%; }
+.audit-table col.c-item { width: 12%; }
+.audit-table col.c-ip { width: 120px; }
+/* details: "key: value" items side by side across the width, wrapping to more lines when needed */
+.audit-table .audit-details { display: flex; flex-wrap: wrap; gap: 4px 6px; }
+.audit-table .audit-details li { background: #f6f6f8; border-radius: 6px; padding: 2px 7px; max-width: 100%; }
+.audit-table .audit-details li + li { margin-top: 0; }
+.audit-table td { vertical-align: top; overflow-wrap: anywhere; }
+.audit-table td:first-child { white-space: nowrap; }
+@media (max-width: 1200px) { .audit-table { table-layout: auto; min-width: 1100px; } }
+@media (max-width: 600px) {
+  .settings-page .set-row > :first-child { flex-basis: 100%; padding-top: 0; }
+  .settings-page .set-row > :last-child:not(:first-child) { flex: 1 1 100%; max-width: 100%; }
+  .audit-date { flex: 1 1 100%; }
+  .audit-filters select.set-input { min-width: 0; }
+}
+/* Phones (RESP-01): long button labels wrap instead of running off the card; the reader bar stacks */
+@media (max-width: 480px) {
+  .export-summary .btn, .export-images .btn { width: 100%; height: auto; min-height: 40px; white-space: normal; text-align: center; justify-content: center; padding: 8px 14px; line-height: 1.3; }
+  .reader-bar { flex-wrap: wrap; }
+  .reader-bar .grow { flex: 1 1 200px; min-width: 0; overflow-wrap: anywhere; }
+  .reader-bar > .tiny { text-align: left !important; }
+  .audit-filters select, .audit-filters label { flex: 1 1 100%; }
+  .audit-filters input[type="date"] { width: 100%; }
+  .mono { overflow-wrap: anywhere; }
+}
+
+/* Login page: gear button (top right) for the database settings */
+.login-wrap { position: relative; }
+.login-gear { position: absolute; top: 14px; right: 14px; z-index: 5; width: 38px; height: 38px; border-radius: 10px; border: 1px solid var(--line, #e3e3e8); background: #fff; color: #555; display: inline-flex; align-items: center; justify-content: center; cursor: pointer; box-shadow: 0 1px 3px rgba(0,0,0,.06); }
+.login-gear:hover { color: var(--red); border-color: var(--red); }
+.login-gear:focus-visible { outline: 2px solid var(--red); outline-offset: 2px; }
+.login-gear .dot { position: absolute; top: 6px; right: 6px; width: 8px; height: 8px; border-radius: 50%; background: var(--red); box-shadow: 0 0 0 2px #fff; }
+.dbset-modal { width: 460px; }
+.dbset-grid { display: grid; grid-template-columns: minmax(0, 1fr) 110px; gap: 0 12px; }
+.dbset-status { display: flex; align-items: center; gap: 8px; margin-top: 10px; padding: 8px 12px; border-radius: 8px; font-size: 13px; font-weight: 600; }
+.dbset-status .dot { width: 9px; height: 9px; border-radius: 50%; flex: none; }
+.dbset-status.on { background: #eaf7ee; color: #1d6b37; }
+.dbset-status.on .dot { background: #23a455; }
+.dbset-status.off { background: var(--red-soft); color: var(--red); }
+.dbset-status.off .dot { background: var(--red); }
+.dbset-wait { margin-top: 12px; padding: 9px 12px; border-radius: 8px; background: #f3f4f8; color: #444; font-size: 12.5px; line-height: 1.5; }
+.dbset-ok { margin-top: 12px; padding: 9px 12px; border-radius: 8px; background: #eaf7ee; color: #1d6b37; font-size: 12.5px; font-weight: 500; line-height: 1.5; }
+@media (max-width: 520px) {
+  .dbset-grid { grid-template-columns: 1fr; }
+  .dbset-modal .row > .btn { flex: 1; justify-content: center; }
+}
+
+/* ================= Compact layout (whole app) =================
+   Less empty space everywhere: tighter page margins, card padding, gaps and table rows. Each card is only as tall
+   as what is in it (a short card is not stretched to the height of the card next to it, which left empty space). */
+@media (min-width: 801px) {
+  .page { padding: 12px 14px 16px; gap: 10px; }
+  .op-page { padding: 12px 14px 16px; gap: 10px; }
+  .topbar { height: 50px; padding-left: 14px; padding-right: 14px; }
+}
+.card { padding: 12px 14px; }
+.card-head { margin-bottom: 8px; }
+.grid { gap: 10px; }
+.table td { padding: 7px 8px; }
+.table th { padding: 6px 8px; }
+.check-row { padding: 6px 0; }
+.set-row { padding: 5px 0; }
+.fb-group { padding-top: 8px; }
+/* Cards next to each other: each keeps its own height (no empty space at the bottom of the shorter one).
+   Rows of small stat cards (.g4, .g5, .stat-cards) still line up, as their boxes are meant to be equal. */
+.page .grid:not(.g4):not(.g5):not(.stat-cards),
+.op-page .grid:not(.g4):not(.g5):not(.stat-cards) { align-items: start !important; }
+
+/* Reports: search box above the table, S.No column */
+.rep-tools { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-bottom: 8px; }
+.rep-search { max-width: 320px; }
+.rep-table .rep-sno { width: 52px; white-space: nowrap; }
+.btn.disabled, a.btn[aria-disabled="true"] { opacity: .5; cursor: not-allowed; pointer-events: auto; }
+@media (max-width: 600px) { .rep-search { max-width: 100%; } }
+
+/* System log (Settings > Security & backups) */
+.syslog-details { margin: 0; max-height: 360px; overflow: auto; background: #f6f6f8; border-radius: 6px; padding: 10px 12px; font-family: var(--mono); font-size: 11px; line-height: 1.5; white-space: pre-wrap; word-break: break-word; }
+@media (max-width: 900px) { .syslog-table { min-width: 900px; } }
+
+/* ================= No empty band at the bottom of the screen =================
+   On computer and tablet screens every page fills the screen height: its last block (the main card, or the row of
+   cards) grows down to the bottom edge, and cards side by side all reach it. A long page still scrolls as before.
+   Phones stack cards one under the other and keep their natural height. */
+@media (min-width: 801px) {
+  /* admin pages */
+  .admin-main > .page { flex: 1 0 auto; }
+  .admin-main > .page > :last-child { flex: 1 0 auto; }
+  .admin-main > .page > .grid:last-child { align-items: stretch !important; align-content: stretch; }
+  .admin-main > .page > .grid:last-child > .card { height: auto; }
+  /* a column of cards inside that row (e.g. Export data): its last card takes the rest of the height */
+  .admin-main > .page > .grid:last-child > div:not(.card) { display: flex; flex-direction: column; }
+  .admin-main > .page > .grid:last-child > div:not(.card) > .card:last-child { flex: 1 0 auto; }
+  /* operator pages: the page's last block grows to the bottom of the operator screen */
+  .op-shell { display: flex; flex-direction: column; }
+  .op-shell .op-page .op-page > :last-child { flex: 1 0 auto; }
+  .op-shell .op-page .op-page > .grid:last-child { align-items: stretch !important; align-content: stretch; }
+}
+
+/* Masters (Library, Location, Shelf …): lists on the left, the chosen list on the right */
+/* the lists are tabs across the top; the chosen list fills the whole width below */
+.masters-wrap, .audit-wrap { display: flex; flex-direction: column; min-width: 0; }
+.masters-wrap > .card, .audit-wrap > .card { flex: 1 0 auto; display: flex; flex-direction: column; }
+.masters-tabs { display: flex; gap: 6px; overflow-x: auto; padding-bottom: 10px; margin-bottom: 10px; border-bottom: 1px solid var(--line); scrollbar-width: thin; }
+.masters-tab { flex: none; display: inline-flex; align-items: center; gap: 7px; height: 32px; padding: 0 12px; border: 1px solid var(--line); background: #fff; border-radius: 8px;
+  font: inherit; font-size: 12.5px; font-weight: 600; color: var(--ink-2); cursor: pointer; white-space: nowrap; }
+.masters-tab:hover { border-color: #cfcfcf; color: var(--ink, #111); }
+.masters-tab.on { border-color: var(--red); background: var(--red-soft); color: var(--red-dark); }
+.masters-tab:focus-visible { outline: 2px solid var(--red); outline-offset: 1px; }
+.masters-count { min-width: 20px; height: 18px; padding: 0 6px; border-radius: 9px; background: #f0f0f3; color: var(--ink-2); font-size: 11px; display: inline-grid; place-items: center; font-variant-numeric: tabular-nums; }
+.masters-tab.on .masters-count { background: #fff; color: var(--red-dark); }
+.masters-tools { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 6px; }
+.masters-add { display: flex; gap: 6px; flex: 2 1 340px; min-width: 0; }
+.masters-add .fb-input { flex: 1 1 auto; min-width: 0; }
+.masters-search { flex: 1 1 220px; min-width: 0; max-width: 360px; margin-left: auto; }
+.masters-summary { margin-bottom: 6px; }
+.masters-table { width: 100%; table-layout: fixed; }
+.masters-table col.c-sno { width: 64px; }
+.masters-table col.c-used { width: 130px; }
+.masters-table col.c-act { width: 170px; }
+.masters-table td { vertical-align: middle; }
+.masters-table .fb-input { width: 100%; max-width: none; }
+.masters-act { white-space: nowrap; }
+.masters-wrap .table-scroll { flex: 1 0 auto; }
+.masters-foot { margin-top: 10px; line-height: 1.5; }
+@media (max-width: 700px) {
+  .masters-search { max-width: none; margin-left: 0; flex-basis: 100%; }
+  .masters-add { flex-basis: 100%; }
+  .masters-table { table-layout: auto; min-width: 560px; }
+}

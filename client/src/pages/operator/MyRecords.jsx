@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { Link } from 'react-router-dom';
+import { Link, useLocation } from 'react-router-dom';
 import { useApi, userId } from '../../api.js';
 import { Card, Pill, SecureImg } from '../../components/ui.jsx';
 import { imageUrl } from '../../components/BookImage.jsx';
@@ -32,6 +32,9 @@ function presets() {
 }
 
 export default function MyRecords() {
+  // Operators use /operator/…; an admin who enters books has the same list under /admin/… (no shift, so no working time)
+  const base = useLocation().pathname.startsWith('/admin') ? '/admin' : '/operator';
+  const isAdmin = base === '/admin';
   const today = iso(new Date());
   const [range, setRange] = useState({ from: '', to: '' });
   const bad = range.from && range.to && range.to < range.from;
@@ -41,14 +44,14 @@ export default function MyRecords() {
   const { data: formCfg } = useApi('/form-config');
   const tagWritingOn = !!formCfg?.tagWriting; // Settings: RFID reader writes accession to tags
   // Working time for the same dates. Refreshed every minute while the dates include today (the shift is running).
-  const { data: work, reload: reloadWork, loading: workLoading } = useApi(`/operator/${userId()}/worktime${!bad && qs ? `?${qs}` : ''}`);
+  const { data: work, reload: reloadWork, loading: workLoading } = useApi(isAdmin ? null : `/operator/${userId()}/worktime${!bad && qs ? `?${qs}` : ''}`);
   const withToday = !range.to || range.to >= today;
   const workTick = useRef(false); // the background refresh every minute does not dim the cards
   useEffect(() => {
-    if (!withToday) return undefined;
+    if (!withToday || isAdmin) return undefined;
     const t = setInterval(() => { workTick.current = true; reloadWork().finally(() => { workTick.current = false; }); }, 60 * 1000);
     return () => clearInterval(t);
-  }, [withToday, reloadWork]);
+  }, [withToday, isAdmin, reloadWork]);
   const oneDay = !!range.from && range.from === range.to;
   const [q, setQ] = useState('');
   const [show, setShow] = useState('all');
@@ -92,7 +95,7 @@ export default function MyRecords() {
           <div className="page-title">My records</div>
           <div className="small muted" style={{ marginTop: 3 }}>Every record you saved, newest first. Open one to correct it.</div>
         </div>
-        <Link to="/operator/new-record" className="btn btn-primary btn-lg">Enter a new book</Link>
+        <Link to={`${base}/new-record`} className="btn btn-primary btn-lg">Enter a new book</Link>
       </div>
 
       <div className="card">
@@ -112,8 +115,8 @@ export default function MyRecords() {
 
       {/* While new figures load for a changed filter, the old ones are dimmed (not shown as if current) */}
       <div className={`grid stat-cards ${(loading && data) || (workLoading && work && !workTick.current) ? 'refreshing' : ''}`} style={{ gridTemplateColumns: 'repeat(auto-fit, minmax(180px, 1fr))' }}>
-        {/* Working time for the chosen dates */}
-        <div className="card">
+        {/* Working time for the chosen dates (operators: from their shift) */}
+        {!isAdmin && <div className="card">
           <div className="stat-label">{oneDay ? (range.from === today ? 'Working time today' : 'Working time') : 'Working time'}</div>
           <div className="stat-value">{work ? work.entering : '…'}</div>
           {work && (
@@ -132,7 +135,7 @@ export default function MyRecords() {
               </div>
             </>
           )}
-        </div>
+        </div>}
         <div className="card">
           <div className="stat-label">Books entered</div>
           <div className="stat-value">{sum.books}</div>
@@ -185,7 +188,7 @@ export default function MyRecords() {
                 <td><Pill tone={r.result.tone}>{r.result.label}</Pill></td>
                 <td className="r">
                   {r.draft
-                    ? <Link className="btn btn-sm btn-continue" to={`/operator/new-record?draft=${r.key}`}>Continue</Link>
+                    ? <Link className="btn btn-sm btn-continue" to={`${base}/new-record?draft=${r.key}`}>Continue</Link>
                     : (
                       <span className="row" style={{ gap: 6, justifyContent: 'flex-end' }}>
                         {tagWritingOn && r.acc && (
@@ -196,7 +199,7 @@ export default function MyRecords() {
                             title={r.tagWritten ? `Accession written to tag ${r.rfid} at ${r.tagWritten}. Click to write it again.` : 'Write the accession number to an RFID tag'}
                           >{r.tagWritten ? '✓ Tag' : 'Tag'}</button>
                         )}
-                        <Link className="btn btn-sm btn-edit" to={`/operator/records/${r.key}/edit`}>Edit</Link>
+                        <Link className="btn btn-sm btn-edit" to={`${base}/records/${r.key}/edit`}>Edit</Link>
                       </span>
                     )}
                 </td>
@@ -225,10 +228,15 @@ function pageList(page, pages) {
   return out;
 }
 
-export function Pager({ page, pages, total, perPage, onPage, onPerPage }) {
-  const first = (page - 1) * perPage + 1;
+/** anchor (optional): a ref to the card the table is in; a new page scrolls back to it instead of to the top of the screen */
+export function Pager({ page, pages, total, perPage, onPage, onPerPage, anchor, sizes = [10, 25, 50, 100] }) {
+  const first = total ? (page - 1) * perPage + 1 : 0;
   const last = Math.min(total, page * perPage);
-  const go = (n) => { onPage(Math.min(pages, Math.max(1, n))); window.scrollTo({ top: 0, behavior: 'smooth' }); };
+  const go = (n) => {
+    onPage(Math.min(pages, Math.max(1, n)));
+    if (anchor?.current) anchor.current.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    else window.scrollTo({ top: 0, behavior: 'smooth' });
+  };
   return (
     <div className="pager">
       <span className="small muted">Showing <b>{first}</b>–<b>{last}</b> of <b>{total}</b></span>
@@ -242,7 +250,7 @@ export function Pager({ page, pages, total, perPage, onPage, onPerPage }) {
       <label className="small muted row" style={{ gap: 6 }}>
         Per page
         <select className="date-input" value={perPage} onChange={(e) => onPerPage(Number(e.target.value))}>
-          {[10, 25, 50, 100].map((n) => <option key={n} value={n}>{n}</option>)}
+          {sizes.map((n) => <option key={n} value={n}>{n}</option>)}
         </select>
       </label>
     </div>

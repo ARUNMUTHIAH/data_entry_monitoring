@@ -20,6 +20,8 @@ const q = async (sql, params = []) => (await db().query(sql, params))[0];
 const n = (v) => Number(v || 0);
 const bad = (msg, status = 400) => Object.assign(new Error(msg), { status });
 const DATE = /^\d{4}-\d{2}-\d{2}$/;
+/** A rupee amount as typed: digits, at most 2 decimals, never negative or in e-notation ("1e3"). */
+export const MONEY = /^\d{1,9}(\.\d{1,2})?$/;
 
 export const PAY_TYPES = {
   per_book: { label: 'Per book', unit: 'book', help: 'for each accepted book' },
@@ -51,16 +53,18 @@ export const rateLabel = (type, rate) => {
 export const BASIS_COLS = 'o.engagement, o.contractor_id, o.referred_by, o.work_role, o.pay_type, o.pay_rate, k.name contractor_name, k.pay_type c_pay_type, k.pay_rate c_pay_rate';
 export const BASIS_JOIN = 'LEFT JOIN contractors k ON k.id = o.contractor_id';
 
-/** The terms that apply to a person: { type, rate, from: 'own' | 'standard' | 'contractor' | null }
- *  Own pay type with no rate of its own = the standard rate for that type (Standard rates). */
+/** The terms that apply to a person: { type, rate, from: 'own' | 'contractor' | 'standard' | null }
+ *  Order: 1. the person's own rate, 2. their contractor's rate (referred by a contractor whose terms are set),
+ *  3. the standard rate for the person's payment basis (Contractor payment > Standard rates). */
 export function termsOf(o) {
-  if (o.pay_type) {
-    const own = n(o.pay_rate);
-    return own > 0 ? { type: o.pay_type, rate: own, from: 'own' } : { type: o.pay_type, rate: n(RATES?.[o.pay_type]), from: 'standard' };
-  }
+  if (o.pay_type && n(o.pay_rate) > 0) return { type: o.pay_type, rate: n(o.pay_rate), from: 'own' };
   if (o.engagement === 'contractor' && o.c_pay_type && n(o.c_pay_rate) > 0) return { type: o.c_pay_type, rate: n(o.c_pay_rate), from: 'contractor' };
+  if (o.pay_type) return { type: o.pay_type, rate: n(RATES?.[o.pay_type]), from: 'standard' };
   return { type: null, rate: 0, from: null };
 }
+
+/** "Priya; Arun" -> ['Priya', 'Arun'] (office staff who referred a person). */
+export const staffNames = (v) => String(v || '').split(';').map((x) => x.trim()).filter(Boolean);
 
 /** Everything a screen needs to show a person's basis. */
 export function basisOf(o) {
@@ -72,11 +76,12 @@ export function basisOf(o) {
     contractorId: o.contractor_id || null,
     contractor: eng === 'contractor' ? o.contractor_name || '' : '',
     referredBy: eng === 'referral' ? o.referred_by || '' : '',
+    referredByList: eng === 'referral' ? staffNames(o.referred_by) : [],
     workRole: WORK_ROLES[o.work_role] ? o.work_role : 'entry',
     workRoleLabel: WORK_ROLES[o.work_role] || WORK_ROLES.entry,
     // "Contractor · Sri Sai Agencies", "Referred by Priya (office)", "Own contract", "Company staff"
     label: eng === 'contractor' ? (o.contractor_name ? `Contractor · ${o.contractor_name}` : 'Contractor · not given')
-      : eng === 'referral' ? (o.referred_by ? `Referred by ${o.referred_by} (office)` : 'Office referral · name not given')
+      : eng === 'referral' ? (o.referred_by ? `Referred by ${staffNames(o.referred_by).join(' and ')} (office)` : 'Office referral · name not given')
         : ENGAGEMENTS[eng].short,
     payType: o.pay_type || '', payRate: o.pay_rate == null ? '' : n(o.pay_rate),
     terms: { type: t.type, rate: t.rate, from: t.from, label: rateLabel(t.type, t.rate) },
@@ -90,7 +95,17 @@ export async function readBasis(body) {
     if (!ENGAGEMENTS[body.engagement]) throw bad('Choose how this person came: referred by a contractor, by office staff, own contract, or company staff.');
     change.engagement = body.engagement;
   }
-  if (body.referredBy !== undefined) change.referred_by = String(body.referredBy || '').trim().slice(0, 120) || null;
+  if (body.referredBy !== undefined) {
+    // One or more office staff: a list, or names separated by ";"
+    const names = (Array.isArray(body.referredBy) ? body.referredBy : String(body.referredBy || '').split(';'))
+      .map((x) => String(x ?? '').trim().replace(/\s+/g, ' ')).filter(Boolean);
+    const uniq = [...new Map(names.map((x) => [x.toLowerCase(), x])).values()];
+    if (uniq.some((x) => x.length > 120)) throw bad('Each staff name can have at most 120 characters.');
+    if (uniq.length > 5) throw bad('Enter at most 5 office staff members.');
+    const joined = uniq.join('; ');
+    if (joined.length > 255) throw bad('The staff names are too long together. Shorten them.');
+    change.referred_by = joined || null;
+  }
   if (change.engagement && change.engagement !== 'referral') change.referred_by = null;
   if (change.engagement === 'referral' && !change.referred_by) throw bad('Enter the name of the office staff member who referred this person.');
   if (body.workRole !== undefined) {
@@ -112,6 +127,7 @@ export async function readBasis(body) {
       // Empty rate = the standard rate for this pay type
       const empty = body.payRate === '' || body.payRate === null || body.payRate === undefined;
       const r = Number(body.payRate);
+      if (!empty && !MONEY.test(String(body.payRate).trim())) throw bad('Rate: type rupees with at most 2 decimals, for example 0.50 or 600. Negative amounts are not allowed.');
       if (empty) {
         const std = (await ensureRates())[body.payType];
         if (!(std > 0)) throw bad(`There is no standard rate for "${PAY_TYPES[body.payType].label}" yet. Enter a rate, or set it in Contractor payment > Standard rates.`);
@@ -167,7 +183,7 @@ export async function saveContractor(id, body = {}) {
   if (body.payType) {
     if (!PAY_TYPES[body.payType]) throw bad('Unknown pay type.');
     const rate = Number(body.payRate);
-    if (!(rate > 0 && rate < 100000000)) throw bad('Enter the contractor rate in rupees, or leave the pay terms empty.');
+    if (!MONEY.test(String(body.payRate ?? '').trim()) || !(rate > 0 && rate < 100000000)) throw bad('Enter the contractor rate in rupees (for example 0.50 or 600), or leave the pay terms empty.');
     payType = body.payType; payRate = Math.round(rate * 100) / 100;
   }
   const row = {
@@ -208,12 +224,17 @@ export async function getRates() {
   };
 }
 export async function saveRates(body = {}) {
+  const save = [];
   for (const k of Object.keys(PAY_TYPES)) {
     if (body[k] === undefined) continue;
-    const v = body[k] === '' || body[k] === null ? 0 : Number(body[k]);
-    if (!(v >= 0 && v < 100000000)) throw bad(`${PAY_TYPES[k].label}: enter an amount in rupees, or leave it empty.`);
-    await db().query('INSERT INTO pay_rates (project_id, pay_type, rate) VALUES (1, ?, ?) ON DUPLICATE KEY UPDATE rate = VALUES(rate)', [k, Math.round(v * 100) / 100]);
+    const raw = body[k] === null ? '' : String(body[k]).trim();
+    if (raw !== '' && !MONEY.test(raw)) throw bad(`${PAY_TYPES[k].label}: "${raw.slice(0, 20)}" is not an amount. Type rupees with at most 2 decimals, for example 0.50 or 600. Negative amounts are not allowed.`);
+    const v = raw === '' ? 0 : Number(raw);
+    if (!(v >= 0 && v < 100000000)) throw bad(`${PAY_TYPES[k].label}: enter an amount below ₹10,00,00,000, or leave it empty.`);
+    save.push([k, Math.round(v * 100) / 100]);
   }
+  // Nothing is saved when one of the rates is wrong
+  for (const [k, v] of save) await db().query('INSERT INTO pay_rates (project_id, pay_type, rate) VALUES (1, ?, ?) ON DUPLICATE KEY UPDATE rate = VALUES(rate)', [k, v]);
   return loadRates();
 }
 
@@ -249,6 +270,7 @@ export async function payDue(upTo) {
   const acc = Object.fromEntries(accepted.map((r) => [r.id, n(r.c)]));
   const pend = Object.fromEntries(pending.map((r) => [r.id, n(r.c)]));
   const paid = Object.fromEntries(paidRows.map((r) => [r.id, r]));
+  const paidEver = Object.fromEntries(history.map((h) => [h.operator_code, true])); // cancelled payments too
   const fullSec = p.targets.fullDayHours * 3600;
   const halfSec = p.targets.halfDayHours * 3600;
   const r2 = (v) => Math.round(v * 100) / 100;
@@ -288,7 +310,7 @@ export async function payDue(upTo) {
       lastPaid: paid[o.id]?.last ? dayMonth(paid[o.id].last) : '',
       status,
     };
-  }).filter((r) => !r.disabled || r.books || r.daysPresent || r.paid);
+  }).filter((r) => !r.disabled || r.books || r.pendingBooks || r.daysPresent || r.paid || r.payments || paidEver[r.id]);
 
   // Group: each contractor, then office referrals, own contract, company staff
   const groups = new Map();
@@ -319,7 +341,7 @@ export async function payDue(upTo) {
     upTo: t, today, upToLabel: dayMonth(`${t}T12:00:00Z`),
     rules: {
       fullDayHours: p.targets.fullDayHours, halfDayHours: p.targets.halfDayHours,
-      text: `Per book: accepted books only. Per day: a full day from ${p.targets.fullDayHours} working hours, a half day from ${p.targets.halfDayHours}. Per hour: working hours only (break and auto break are not paid). Project based: the fixed amount.`,
+      text: `Per book: accepted books only. Per day: a full day from ${p.targets.fullDayHours} working hours, a half day from ${p.targets.halfDayHours}. Per hour: working hours only (breaks are not paid). Project based: the fixed amount.`,
     },
     standard: Object.entries(RATES || {}).map(([k, v]) => ({ key: k, text: rateLabel(k, v) })),
     stats: {
@@ -362,8 +384,10 @@ export async function approvePayments(user, { items, upTo, reference, note } = {
         if (it.expected !== undefined && Math.abs(Number(it.expected) - r.due) > 0.009) {
           throw bad(`The amount due to ${r.name} is now ${rupees(r.due)} (it was ${rupees(it.expected)} when the page loaded). Check it and approve again.`);
         }
-        const amount = Math.round(Number(it.amount ?? r.due) * 100) / 100;
-        if (!(amount > 0)) throw bad(`Enter the amount to pay ${r.name}.`);
+        const rawAmt = it.amount === undefined || it.amount === null ? String(r.due) : String(it.amount).trim();
+        if (!/^\d{1,9}(\.\d+)?$/.test(rawAmt)) throw bad(`Amount for ${r.name}: "${rawAmt.slice(0, 20)}" is not an amount. Type rupees, for example 250 or 250.50.`);
+        const amount = Math.round(Number(rawAmt) * 100) / 100;
+        if (!(amount > 0)) throw bad(`Enter the amount to pay ${r.name} (more than ₹0).`);
         if (amount > r.due + 0.009) throw bad(`${r.name} can be paid at most ${rupees(r.due)}.`);
         rows.push({ r, amount });
       }

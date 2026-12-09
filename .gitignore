@@ -2,3 +2,11 @@ node_modules/
 client/dist/
 server/.env
 server/storage/
+reader-agent/agent.log
+*.log
+.env
+.env.*
+!.env.example
+
+# System log fallback files (written when the database is not reachable)
+server/logs/

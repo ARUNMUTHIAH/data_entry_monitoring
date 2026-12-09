@@ -1,11 +1,11 @@
 import { useEffect, useState } from 'react';
 import { useSearchParams } from 'react-router-dom';
-import { api, currentUser, useApi, fmtUS } from '../../api.js';
+import { api, currentUser, useApi, fmtUS, clearSession } from '../../api.js';
 import FormSettings from './FormSettings.jsx';
 import EmailReports from './EmailReports.jsx';
 import SecurityBackups from './SecurityBackups.jsx';
 import { Topbar } from '../../components/AdminLayout.jsx';
-import { Card, Loading, Pill, Toggle, useToast } from '../../components/ui.jsx';
+import { Card, Loading, PasswordInput, Pill, Toggle, useToast } from '../../components/ui.jsx';
 import { ACCESSION_LIMITS, formatAccession, validateAccessionSettings } from '../../../../shared/accession.js';
 
 const TABS = [['general', 'General'], ['form', 'New record form'], ['email', 'Email reports'], ['security', 'Security & backups']];
@@ -40,6 +40,11 @@ function GeneralSettings({ tabs }) {
   // Saved only when the admin clicks Save on the Targets card
   const saveTargets = async (values) => {
     const changed = data.targets.filter((t) => values[t.key] !== undefined && values[t.key].trim() !== String(t.value));
+    // Full day before half day when the full day gets longer (and the other way round), so the server's
+    // "half day shorter than full day" check always compares with the right value
+    const fullUp = Number(values.full_day_hours) > Number(data.targets.find((t) => t.key === 'full_day_hours')?.value);
+    const rank = (k) => (k === 'full_day_hours' ? (fullUp ? 0 : 2) : k === 'half_day_hours' ? 1 : 0);
+    changed.sort((a, b) => rank(a.key) - rank(b.key));
     let ok = 0;
     for (const t of changed) {
       const r = await tryIt(() => api.put(`/admin/settings/targets/${t.key}`, { value: values[t.key].trim() }), null);
@@ -54,11 +59,12 @@ function GeneralSettings({ tabs }) {
   return (
     <>
       <Topbar title="Settings">{tabs}</Topbar>
-      <div className="page">
+      <div className="page settings-page">
         <div className="grid g3" style={{ alignItems: 'start' }}>
           <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
             <ProjectCard p={data.project} onSave={saveProject} />
             <ShiftCard s={data.shift} onSave={saveShift} />
+            <DbConnectionCard />
           </div>
 
           <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
@@ -73,14 +79,14 @@ function GeneralSettings({ tabs }) {
               {data.checks.map((c) => (
                 <div key={c.key} className="check-row">
                   <Toggle on={c.on} onChange={(on) => toggle(c, on)} />
-                  <div><div className="small bold">{c.label}</div><div className="tiny muted" style={{ marginTop: 2 }}>{c.sub}</div></div>
+                  <div style={{ flex: 1, minWidth: 0 }}><div className="small bold">{c.label}</div><div className="tiny muted" style={{ marginTop: 2 }}>{c.sub}</div></div>
                 </div>
               ))}
             </Card>
             <Card title="Spelling">
               {[['corrections', 'Common misspellings', data.lists.corrections, 0]].map(([k, label, count, pending]) => (
                 <div key={k} className="between small" style={{ marginBottom: 6 }}>
-                  <span>{label}{pending > 0 && <Pill tone="amber" className="" >{pending} to approve</Pill>}</span>
+                  <span>{label}{pending > 0 && <span style={{ marginLeft: 6 }}><Pill tone="amber">{pending} to approve</Pill></span>}</span>
                   <span className="row" style={{ gap: 6 }}><b>{fmtUS(count)}</b><button className="btn btn-sm" onClick={() => setLists(k)}>Manage</button></span>
                 </div>
               ))}
@@ -118,7 +124,14 @@ function targetError(t, raw) {
   if (!Number.isFinite(x) || x < 0) return 'Type a number.';
   if ((t.type || t.valueType) === 'percent' && x > 100) return 'From 0 to 100.';
   if ((t.type || t.valueType) === 'minutes' && (x < 1 || x > 1440)) return 'From 1 to 1440 minutes.';
+  if (['daily', 'hourly'].includes(t.key) && (!Number.isInteger(x) || x < 1)) return 'A whole number of books, 1 or more (no decimals).';
+  if (['full_day_hours', 'half_day_hours'].includes(t.key) && (!(x > 0 && x <= 24) || Math.round(x * 4) !== x * 4)) return 'From 0.25 to 24 hours, in quarter hours.';
   return null;
+}
+/** Half day must be shorter than full day (both on the Targets card). */
+function dayHoursError(v) {
+  const full = Number(v.full_day_hours); const half = Number(v.half_day_hours);
+  return full > 0 && half > 0 && half >= full ? `A half day (${half} h) must be shorter than a full day (${full} h).` : null;
 }
 
 function TargetsCard({ targets, onSave }) {
@@ -128,6 +141,7 @@ function TargetsCard({ targets, onSave }) {
   useEffect(() => { setV(initial()); }, [targets]); // eslint-disable-line react-hooks/exhaustive-deps
   const dirty = targets.some((t) => (v[t.key] ?? '').trim() !== String(t.value ?? ''));
   const errs = Object.fromEntries(targets.map((t) => [t.key, targetError(t, v[t.key])]).filter(([, e]) => e));
+  if (!errs.half_day_hours && !errs.full_day_hours && dayHoursError(v) && targets.some((t) => t.key === 'half_day_hours')) errs.half_day_hours = dayHoursError(v);
   const hasErr = Object.keys(errs).length > 0;
   const save = async () => { if (hasErr) return; setBusy(true); try { await onSave(v); } finally { setBusy(false); } };
   return (
@@ -172,6 +186,98 @@ function ProjectCard({ p, onSave }) {
   );
 }
 
+/**
+ * Database connection: the MySQL database this app uses (server/dbSettings.js). Saving checks the connection first;
+ * nothing changes if it fails. After a move to another database everyone logs in again (logins are kept in the database).
+ */
+function DbConnectionCard() {
+  const { data, error, reload } = useApi('/admin/db-settings');
+  const toast = useToast();
+  const [v, setV] = useState(null);
+  const [busy, setBusy] = useState('');
+  const [msg, setMsg] = useState(null); // { ok, text }
+  const [needAdmin, setNeedAdmin] = useState(false); // the typed database is new: ask for its first "admin" password
+  const [adminPassword, setAdminPassword] = useState('');
+  useEffect(() => {
+    if (data) setV({ host: data.host, port: String(data.port), database: data.database, user: data.user, password: '' });
+  }, [data]);
+  if (!data || !v) return <Card title="Database connection"><div className="tiny muted">{error || 'Loading…'}</div></Card>;
+
+  const errs = {};
+  if (!v.host.trim()) errs.host = 'Enter the database server.';
+  if (!/^\d{1,5}$/.test(v.port.trim()) || Number(v.port) < 1 || Number(v.port) > 65535) errs.port = 'From 1 to 65535.';
+  if (!/^[A-Za-z0-9_]{1,64}$/.test(v.database.trim())) errs.database = 'Letters, digits and _ only.';
+  if (!v.user.trim()) errs.user = 'Enter the MySQL user.';
+  const hasErr = Object.keys(errs).length > 0;
+  const moved = v.host.trim() !== data.host || v.port.trim() !== String(data.port) || v.database.trim() !== data.database;
+  const dirty = moved || v.user.trim() !== data.user || v.password !== '';
+
+  const run = (what) => async () => {
+    if (busy || hasErr) return;
+    setBusy(what); setMsg(null);
+    try {
+      const r = await api.post(`/admin/db-settings/${what}`, { ...v, host: v.host.trim(), port: v.port.trim(), database: v.database.trim(), user: v.user.trim(), adminPassword: needAdmin ? adminPassword : undefined });
+      setMsg({ ok: true, text: r.message });
+      if (what === 'test') setNeedAdmin(!!r.isNew);
+      if (what === 'save') {
+        toast.success(r.message, { title: 'Saved' });
+        if (moved) {
+          // Logins are kept in the database: on another database this login does not exist
+          setTimeout(() => { clearSession(); window.location.href = '/login'; }, 1500);
+        } else reload();
+      }
+    } catch (e) {
+      setMsg({ ok: false, text: `${what === 'test' ? 'Test failed.' : 'Not saved.'} ${e.message}` });
+      if (e.data?.needsAdminPassword) setNeedAdmin(true);
+    } finally { setBusy(''); }
+  };
+
+  const f = (k, label, extra = {}) => (
+    <div className="set-row">
+      <div className="small">{label}{extra.required !== false && <span style={{ color: 'var(--red)' }}> *</span>}</div>
+      <div style={{ textAlign: 'right' }}>
+        <input className={`set-input${errs[k] ? ' bad' : ''}`} aria-invalid={!!errs[k]} aria-label={label} style={{ minWidth: 170 }}
+          value={v[k]} onChange={(e) => { setV({ ...v, [k]: e.target.value }); setMsg(null); setNeedAdmin(false); }} autoCapitalize="none" spellCheck={false} autoComplete="off" {...extra} required={undefined} />
+        {errs[k] && <div className="fb-err">{errs[k]}</div>}
+      </div>
+    </div>
+  );
+  return (
+    <Card title="Database connection" right={<Pill tone={data.connected ? 'green' : 'red'}>{data.connected ? 'Connected' : 'Not connected'}</Pill>}>
+      {data.connected && <div className="small" style={{ marginBottom: 4 }}>Using <b>{data.database}</b> on <b>{data.host}</b></div>}
+      <div className="tiny muted" style={{ lineHeight: 1.5, marginBottom: 8 }}>
+        The MySQL database this app uses. Saving checks the connection first; nothing changes if it fails. Everyone signs in again after it is changed.
+      </div>
+      {f('host', 'Database server', { placeholder: 'localhost' })}
+      {f('port', 'Port', { inputMode: 'numeric', placeholder: '3306' })}
+      {f('database', 'Database name')}
+      {f('user', 'MySQL user')}
+      <div className="set-row">
+        <div className="small">MySQL password</div>
+        <div style={{ textAlign: 'right' }}>
+          <PasswordInput className="set-input" aria-label="MySQL password" style={{ minWidth: 170 }} value={v.password} autoComplete="new-password"
+            placeholder={data.hasPassword ? 'Saved — leave empty to keep it' : 'No password saved'} onChange={(e) => { setV({ ...v, password: e.target.value }); setMsg(null); }} />
+        </div>
+      </div>
+      {needAdmin && (
+        <div className="set-row">
+          <div><div className="small">Admin password<span style={{ color: 'var(--red)' }}> *</span></div><div className="tiny muted">first "admin" login of the new database</div></div>
+          <div style={{ textAlign: 'right' }}>
+            <PasswordInput className="set-input" aria-label="Admin password for the new database" style={{ minWidth: 170 }} value={adminPassword} autoComplete="new-password"
+              placeholder="8+ chars, A-z, 0-9, @#" onChange={(e) => { setAdminPassword(e.target.value); setMsg(null); }} />
+          </div>
+        </div>
+      )}
+      {msg && <div className="small" role={msg.ok ? 'status' : 'alert'} style={{ marginTop: 8, color: msg.ok ? 'var(--green, #1e7b45)' : 'var(--red, #c0392b)' }}>{msg.text}</div>}
+      <div className="row" style={{ justifyContent: 'flex-end', gap: 6, marginTop: 10 }}>
+        {dirty && <button className="btn btn-sm btn-ghost" disabled={!!busy} onClick={() => { setV({ host: data.host, port: String(data.port), database: data.database, user: data.user, password: '' }); setMsg(null); }}>Undo</button>}
+        <button className="btn btn-sm" disabled={!!busy || hasErr} onClick={run('test')}>{busy === 'test' ? 'Testing…' : 'Test connection'}</button>
+        <button className="btn btn-sm btn-primary" disabled={!!busy || hasErr || !dirty} title={!dirty ? 'Nothing changed' : undefined} onClick={run('save')}>{busy === 'save' ? 'Saving…' : 'Save'}</button>
+      </div>
+    </Card>
+  );
+}
+
 /** Accession number: automatic or typed, starting number, prefix, suffix and digits, saved together. */
 function AccessionCard() {
   const toast = useToast();
@@ -179,13 +285,26 @@ function AccessionCard() {
   const [v, setV] = useState(null);
   const [busy, setBusy] = useState(false);
   useEffect(() => { if (data && !v) setV({ ...data.settings, next: String(data.next) }); }, [data, v]);
+  // Each prefix/suffix is its own series: the highest number used is looked up for the one being typed
+  const seriesKey = v ? JSON.stringify([v.prefix, v.suffix]) : '';
+  const [series, setSeries] = useState({ key: '', highest: null });
+  useEffect(() => {
+    if (!v) return undefined;
+    const t = setTimeout(() => {
+      api.get(`/admin/accession?prefix=${encodeURIComponent(v.prefix || '')}&suffix=${encodeURIComponent(v.suffix || '')}`)
+        .then((r) => setSeries({ key: seriesKey, highest: r.highestUsed })).catch(() => {});
+    }, 300);
+    return () => clearTimeout(t);
+  }, [seriesKey]); // eslint-disable-line react-hooks/exhaustive-deps
   if (!data || !v) return <Card title="Accession number"><div className="tiny muted">{error || 'Loading…'}</div></Card>;
 
   const saved = { ...data.settings, next: String(data.next) };
   const dirty = JSON.stringify(v) !== JSON.stringify(saved);
   const fmt = { ...v, digits: Number(v.digits) || 1 };
   const n = Number(v.next);
-  const nextOk = Number.isInteger(n) && n >= 1 && !(data.highestUsed && n <= data.highestUsed);
+  const isSaved = v.prefix === data.settings.prefix && v.suffix === data.settings.suffix;
+  const highest = series.key === seriesKey ? series.highest : isSaved ? data.highestUsed : null;
+  const nextOk = Number.isInteger(n) && n >= 1 && !(highest && n <= highest);
   const problems = validateAccessionSettings({ ...v, digits: Number(v.digits) });
   const err = (k) => problems.find((p) => p.prop === `accession.${k}`)?.message;
   const set = (k, clean = (x) => x) => (e) => setV({ ...v, [k]: clean(e.target.value) });
@@ -193,7 +312,7 @@ function AccessionCard() {
 
   const save = async () => {
     if (problems.length) { toast.warning(problems[0].message); return; }
-    if (!nextOk) { toast.warning(data.highestUsed ? `The starting number must be above ${data.highestUsed}, the highest number already used.` : 'The starting number must be a whole number above 0.'); return; }
+    if (!nextOk) { toast.warning(highest ? `The starting number must be above ${highest}: ${formatAccession(highest, fmt)} is already used.` : 'The starting number must be a whole number above 0.'); return; }
     if (n !== data.next && !window.confirm(`Every computer will continue from ${formatAccession(n, fmt)}. Continue?`)) return;
     setBusy(true);
     try {
@@ -222,9 +341,9 @@ function AccessionCard() {
       <div className="tiny muted" style={{ marginBottom: 4, lineHeight: 1.45 }}>
         Given automatically on save.
       </div>
-      {row('Start from (next number)', data.highestUsed ? `Highest used: ${data.highestUsed}` : 'No numbers used yet',
+      {row('Start from (next number)', highest ? `Highest used: ${formatAccession(highest, fmt)}` : `No numbers used yet${v.prefix || v.suffix ? ' with this prefix/suffix' : ''}`,
         <input className="set-input" type="number" min={1} step={1} style={{ width: 120 }} value={v.next} onChange={set('next')} />,
-        v.next !== '' && !nextOk ? (data.highestUsed ? `Must be above ${data.highestUsed}.` : 'A whole number above 0.') : null)}
+        v.next !== '' && !nextOk ? (highest ? `Must be above ${highest}.` : 'A whole number above 0.') : null)}
       {row('Prefix', 'Before the number, e.g. LIB/',
         <input className="set-input mono" style={{ width: 120, textAlign: 'left' }} maxLength={ACCESSION_LIMITS.prefix} placeholder="none" value={v.prefix} onChange={set('prefix', noSpace)} />, err('prefix'))}
       {row('Suffix', 'After the number, e.g. /2026',
@@ -275,7 +394,21 @@ function ListsModal({ kind, onClose }) {
   useEffect(() => { load(''); /* eslint-disable-next-line react-hooks/exhaustive-deps */ }, [kind]);
   const add = async (e) => {
     e.preventDefault();
-    try { setData(await api.post(`/admin/lists/${kind}`, { name, correct })); setName(''); setCorrect(''); setQ(''); toast.success(`${name.trim()} is on the list now.`, { title: 'Added' }); } catch (x) { toast.error(x.message, { title: 'Not added' }); }
+    if (kind === 'corrections' && name.trim().toLowerCase() === correct.trim().toLowerCase()) { toast.error('The wrong spelling and the right one are the same. Type the misspelt word first, then the correct word.', { title: 'Not added' }); return; }
+    const send = async (replace) => {
+      setData(await api.post(`/admin/lists/${kind}`, { name, correct, ...(replace ? { replace: true } : {}) }));
+      setName(''); setCorrect(''); setQ('');
+      toast.success(replace ? `${name.trim()} now corrects to ${correct.trim()}.` : `${name.trim()} is on the list now.`, { title: replace ? 'Replaced' : 'Added' });
+    };
+    try { await send(false); } catch (x) {
+      // Already on the list with another right spelling: ask before replacing it
+      if (x.status === 409 && window.confirm(`${x.message}
+
+OK: replace it.
+Cancel: keep the one on the list.`)) {
+        try { await send(true); } catch (y) { toast.error(y.message, { title: 'Not replaced' }); }
+      } else if (x.status !== 409) toast.error(x.message, { title: 'Not added' });
+    }
   };
   const change = async (item, action) => {
     if (action === 'delete' && !window.confirm(`Remove "${item.name}" from the list?`)) return;
@@ -322,9 +455,14 @@ function RfidReaderCard() {
   const [busyId, setBusyId] = useState(null);
   const [query, setQuery] = useState('');
   const [view, setView] = useState('all');
+  // Someone just turned on or off stays in the list shown (e.g. under "Off") until the list is changed, so the row
+  // does not jump away under the mouse
+  const [stay, setStay] = useState(() => new Set());
+  useEffect(() => { setStay(new Set()); }, [view, query]);
   const ops = data?.operators || [];
   const set = async (op, want) => {
     setBusyId(op.id);
+    setStay((x) => new Set(x).add(op.id));
     setData({ operators: ops.map((o) => (o.id === op.id ? { ...o, on: want } : o)) });
     try {
       setData(await api.put(`/admin/tag-writers/${op.id}`, { on: want }));
@@ -337,7 +475,7 @@ function RfidReaderCard() {
   const count = ops.filter((o) => o.on).length;
   const q = query.trim().toLowerCase();
   const shown = ops.filter((o) =>
-    (view === 'all' || (view === 'on' ? o.on : !o.on)) &&
+    (view === 'all' || stay.has(o.id) || (view === 'on' ? o.on : !o.on)) &&
     (!q || `${o.name} ${o.id} ${o.pc || ''}`.toLowerCase().includes(q)));
   return (
     <Card title="RFID reader" right={data ? <span className="tiny muted">{count} of {ops.length} operators</span> : null}>
@@ -364,10 +502,10 @@ function RfidReaderCard() {
               <div key={o.id} style={{ display: 'flex', alignItems: 'center', gap: 10, padding: '8px 12px', borderBottom: '1px solid var(--line, #eee)' }}>
                 <div style={{ flex: 1, minWidth: 0 }}>
                   <div className="small bold">{o.name}</div>
-                  <div className="tiny muted">{o.id}{o.pc ? ` · ${o.pc}` : ''}{o.pending ? ' · pending' : ''}</div>
+                  <div className="tiny muted">{o.id}{o.pc ? ` · ${o.pc}` : ''}{o.pending ? ' · pending' : ''}{o.disabled ? ' · login disabled' : ''}</div>
                 </div>
                 <span className="tiny muted">{o.on ? 'On' : 'Off'}</span>
-                <Toggle on={o.on} onChange={(v) => set(o, v)} disabled={busyId === o.id} title={o.on ? 'Turn off' : 'Turn on'} />
+                <Toggle on={o.on} onChange={(v) => set(o, v)} disabled={busyId === o.id || o.disabled} title={o.disabled ? 'The login is disabled' : o.on ? 'Turn off' : 'Turn on'} />
               </div>
             ))}
           </div>

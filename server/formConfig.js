@@ -147,6 +147,8 @@ export function sanitizeConfig(input, current = defaultConfig()) {
       min: numOrNull(raw.min), max: numOrNull(raw.max),
       pattern, patternMessage: str(raw.patternMessage, 160),
       spellcheck: !!raw.spellcheck && ['text', 'textarea'].includes(type),
+      // Drop-down: operators may add a new option from the New record form (e.g. a new library)
+      allowAdd: !!raw.allowAdd && type === 'select' && !['classScheme', 'ddc'].includes(key),
       showIf: str(raw.showIf ?? base?.showIf ?? '', 40),
       mono: !!raw.mono,
       builtin: !!base,
@@ -174,6 +176,7 @@ export function sanitizeConfig(input, current = defaultConfig()) {
     if (base?.auto === 'bookNumber') out.style = raw.style === 'cutter' ? 'cutter' : 'surname3';
     // Class number drop-down (e.g. Department): a number per scheme for each option, used in the call number
     if (key === 'ddc' && out.type === 'select') out.classCodes = cleanClassCodes(raw.classCodes, out.options);
+    if (out.type !== 'select' || ['classScheme', 'ddc'].includes(key)) out.allowAdd = false;
     if (out.type === 'checkbox') { out.defaultValue = out.defaultValue === '1' ? '1' : '0'; out.placeholder = ''; out.pattern = ''; out.minLength = null; out.maxLength = null; }
     if (out.readOnly && !out.auto && !out.defaultValue) out.required = false;
     fields.push(out);
@@ -242,4 +245,24 @@ export async function saveConfig(next, by) {
 
 export function resetConfig(by) {
   return saveConfig({ ...defaultConfig(), version: (config.version || 0) + 1, updatedAt: new Date().toISOString() }, by);
+}
+
+/**
+ * An operator adds a new option to a drop-down the admin opened for it ("Operators can add a new option").
+ * Returns { config, option } (the option as listed: an existing one when only capitals or spaces differ).
+ */
+export async function addFieldOption(key, value, by) {
+  const fd = config.fields.find((x) => x.key === key);
+  if (!fd || fd.type !== 'select' || !fd.visible) throw Object.assign(new Error('That field is not a drop-down on the form.'), { status: 400 });
+  if (!fd.allowAdd) throw Object.assign(new Error(`New options cannot be added to ${fd.label}. Ask the admin to add it in Settings > New record form.`), { status: 400 });
+  const v = String(value ?? '').trim().replace(/\s+/g, ' ');
+  if (!v) throw Object.assign(new Error(`Type the new ${fd.label.toLowerCase()}.`), { status: 400 });
+  if (v.length > 80) throw Object.assign(new Error('A new option can have at most 80 characters.'), { status: 400 });
+  if (!/^[\p{L}\p{N}][\p{L}\p{N} .,'&()/-]*$/u.test(v)) throw Object.assign(new Error("Use letters, digits, spaces and . , ' & ( ) / - only, starting with a letter or digit."), { status: 400 });
+  const same = fd.options.find((o) => o.trim().toLowerCase() === v.toLowerCase());
+  if (same) return { config, option: same, existed: true };
+  if (fd.options.length >= 500) throw Object.assign(new Error(`${fd.label} already has 500 options. Ask the admin to tidy the list.`), { status: 400 });
+  const next = { ...config, version: (config.version || 0) + 1, updatedAt: new Date().toISOString(), fields: config.fields.map((x) => (x.key === key ? { ...x, options: [...x.options, v] } : x)) };
+  await saveConfig(next, by);
+  return { config, option: v, existed: false };
 }

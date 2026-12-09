@@ -4,7 +4,7 @@ import { api, currentUser, logout, useApi } from '../api.js';
 import { Logo, ToastProvider } from './ui.jsx';
 import IdleLogout from './IdleLogout.jsx';
 import {
-  IconHome, IconLive, IconHourly, IconUsers, IconClock, IconFlag, IconDownload, IconRupee, IconGear, IconBell, IconReport,
+  IconHome, IconLive, IconHourly, IconUsers, IconClock, IconFlag, IconDownload, IconRupee, IconGear, IconBell, IconReport, IconFilePlus, IconTree, IconFile,
 } from './Icons.jsx';
 
 const NAV = [
@@ -14,6 +14,10 @@ const NAV = [
   { to: 'hourly-output', label: 'Hourly output', icon: IconHourly },
   { to: 'operators', label: 'Operators', icon: IconUsers },
   { to: 'attendance', label: 'Attendance', icon: IconClock },
+  { sec: 'Book entry' },
+  { to: 'new-record', label: 'New record', icon: IconFilePlus },
+  { to: 'my-records', label: 'My records', icon: IconFile },
+  { to: 'masters', label: 'Masters', icon: IconTree },
   { sec: 'Quality' },
   { to: 'review-queue', label: 'Review queue', icon: IconFlag, badge: true },
   { sec: 'Delivery' },

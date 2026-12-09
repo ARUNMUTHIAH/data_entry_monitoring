@@ -19,6 +19,24 @@ import ExportData from './pages/admin/ExportData.jsx';
 import Payment from './pages/admin/Payment.jsx';
 import Settings from './pages/admin/Settings.jsx';
 import Reports from './pages/admin/Reports.jsx';
+import Masters from './pages/admin/Masters.jsx';
+import { Topbar } from './components/AdminLayout.jsx';
+
+// An admin can enter books too: the same New record page, inside the admin screens (saved under the admin's login)
+const AdminNewRecord = ({ edit = false }) => (
+  <>
+    <Topbar title={edit ? 'Edit book record' : 'New record'} />
+    <div className="page"><NewRecord /></div>
+  </>
+);
+
+// The admin's own saved records and drafts: the operator's My records list, inside the admin screens
+const AdminMyRecords = () => (
+  <>
+    <Topbar title="My records" />
+    <div className="page"><MyRecords /></div>
+  </>
+);
 
 export default function App() {
   return (
@@ -53,6 +71,10 @@ export default function App() {
         <Route path="payment" element={<Payment />} />
         <Route path="settings" element={<Settings />} />
         <Route path="reports" element={<Reports />} />
+        <Route path="new-record" element={<AdminNewRecord />} />
+        <Route path="my-records" element={<AdminMyRecords />} />
+        <Route path="masters" element={<Masters />} />
+        <Route path="records/:key/edit" element={<AdminNewRecord edit />} />
       </Route>
 
       <Route path="*" element={<RoleHome />} />
